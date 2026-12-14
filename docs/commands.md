@@ -39,6 +39,7 @@ skl remove notes             # remove from the manifest and unlink
 
 skl info review              # provenance, selection rules, content and link ownership
 skl info pstack              # a plugin: pinned commit, folders, and installs
+skl lock check [--json]      # unreleased, check pins and manifest coverage offline
 skl doctor                   # diagnose installation problems without changing files
 skl verify                   # check pinned cached content offline using existing Git cache
 skl verify review --json     # verify selected content with versioned JSON output

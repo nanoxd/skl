@@ -16,13 +16,15 @@ With Homebrew (macOS or Linux):
 
 ```sh
 brew tap nanoxd/skl https://github.com/nanoxd/skl
+# If Homebrew requires trust, review the formula before running this line.
+# brew trust --formula nanoxd/skl/skl
 brew install nanoxd/skl/skl
 ```
 
 Or build from source with Cargo:
 
 ```sh
-cargo install --git https://github.com/nanoxd/skl
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.4.1
 ```
 
 Or download a [prebuilt binary](https://github.com/nanoxd/skl/releases) for macOS
@@ -63,7 +65,12 @@ skills = ["frontend-design", "skill-creator"]
 
 Keep `~/.config/skl/skills.toml` and the generated `skills.lock` in your dotfiles.
 On another machine, restore those files and run `skl sync --locked` to install
-the pinned Git versions without changing the lockfile.
+the pinned Git versions without changing the lockfile. For [Xcode](docs/xcode.md)
+or other app exports, run a normal sync on a fresh machine to populate its cache.
+Linux skips Xcode by default.
+
+Development builds also support `skl lock check` for offline
+pin and coverage checks. This command is unavailable in v0.4.1.
 
 ```sh
 skl update --dry-run --patch  # Review available updates

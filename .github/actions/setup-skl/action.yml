@@ -2,7 +2,7 @@ name: Set up skl
 description: Install a version-pinned skl release with checksum verification on macOS or Linux
 inputs:
   version:
-    description: Exact release tag to install (for example v0.1.0)
+    description: Exact release tag to install (for example v0.4.1)
     required: true
 outputs:
   path:
@@ -19,7 +19,7 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$SKL_SETUP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-          echo '::error::version must be an exact release tag, such as v0.1.0'
+          echo '::error::version must be an exact release tag, such as v0.4.1'
           exit 1
         fi
         case "$(uname -s)/$(uname -m)" in

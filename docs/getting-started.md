@@ -16,13 +16,22 @@ With Homebrew (macOS or Linux):
 
 ```sh
 brew tap nanoxd/skl https://github.com/nanoxd/skl
+# If Homebrew requires trust, review the formula before running this line.
+# brew trust --formula nanoxd/skl/skl
 brew install nanoxd/skl/skl
+```
+
+In a Brewfile, trust the individual formula and give Homebrew the tap URL.
+
+```
+tap 'nanoxd/skl', 'https://github.com/nanoxd/skl'
+brew 'nanoxd/skl/skl', trusted: true
 ```
 
 Or build from source with Cargo:
 
 ```sh
-cargo install --git https://github.com/nanoxd/skl
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.4.1
 ```
 
 Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc) are attached to each
@@ -38,6 +47,26 @@ To upgrade:
 ```sh
 brew update
 brew upgrade nanoxd/skl/skl
+```
+
+### Linux without Homebrew
+
+This example installs the x86_64 glibc build of v0.4.1 and checks the archive
+against the SHA-256 pinned in that release's Homebrew formula. It requires
+`curl`, `sha256sum`, `tar` and `install`. Put `~/.local/bin` on your PATH.
+
+```sh
+(
+  set -eu
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  cd "$stage"
+  archive=skl-x86_64-unknown-linux-gnu.tar.gz
+  curl -fLsS "https://github.com/nanoxd/skl/releases/download/v0.4.1/$archive" -o "$archive"
+  printf '%s  %s\n' a62e445bda1c6971fc48e2574121c33a5541c425d5fa201f14af81ca1227e17b "$archive" | sha256sum -c -
+  tar -xzf "$archive" skl
+  install -Dm755 skl "$HOME/.local/bin/skl"
+)
 ```
 
 ## Quick start
@@ -93,21 +122,18 @@ directories, so restore those directories too; their contents aren't pinned.
 
 ## Dotfiles integration
 
-Commit `~/.config/skl` with your dotfiles, or link `skills.toml` and `skills.lock`
-into it from your dotfiles repo. To bring a machine up to date whenever you pull, add
-a post-merge hook to the dotfiles repo:
+Keep both files in version control.
 
-```sh
-#!/bin/sh
-# .git/hooks/post-merge
-command -v skl >/dev/null && skl sync
-```
+On a fresh machine, review the manifest before running any export commands.
+Git pins are downloadable. App snapshots require a local cache, so run
+`skl sync` once on machines that need those exports and review any lock changes.
+Different Xcode builds can produce different snapshots. Linux skips Xcode by default.
 
-In a bootstrap script, install `skl` after linking your dotfiles, set the machine's
-profile, and sync:
+Development builds include an unreleased `skl lock check` command to check
+pins and active source coverage offline. Skip this step on v0.4.1.
 
-```sh
-cargo install --git https://github.com/nanoxd/skl
-skl profile set personal
-skl sync
-```
+Set a machine profile once with `skl profile set personal` if the manifest uses
+profiles. Routine syncs reuse the saved selection. Run `skl profile` to inspect
+it, `skl sync --dry-run` to preview links, and `skl doctor` after installation.
+If a link conflicts, inspect the existing directory before deciding whether
+to move it aside. Use `skl verify` to check the installed content offline.

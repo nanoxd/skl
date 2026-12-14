@@ -10,6 +10,23 @@ Use `skl info NAME` to inspect one skill or plugin and `skl doctor` to check you
 
 [Diagnostics](#diagnostics) · [Content verification](#content-verification) · [JSON inspection](#json-inspection)
 
+## Checking a shared lockfile (unreleased)
+
+This command requires a development build and is unavailable in v0.4.1.
+Run `skl lock check` before committing dotfiles or restoring another machine.
+It checks the format of all stored pins, including inactive ones, then checks
+the manifest for missing or stale pins and wildcard coverage on the current OS
+and profile. It needs no store, Git checkout, installed app or agent CLI. It
+does not check whether a remote commit exists or whether a cached export matches
+its digest. Use `skl verify` for installed content.
+
+`skl lock check --json` exits 0 when covered. Missing or stale entries exit 1
+with status `unhealthy` and code `lock-drift`. Malformed commits and digests
+exit 1 with status `error` and codes `invalid-commit` and `invalid-digest`.
+These diagnostics also appear on other JSON commands that load the lock.
+Restore a known-good revision if a digest is truncated. A digest cannot
+reconstruct the exported files.
+
 ## Diagnostics
 
 `skl doctor` checks the active profiles and OS for missing skills, invalid cached
