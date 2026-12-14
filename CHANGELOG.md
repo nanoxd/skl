@@ -55,6 +55,14 @@ All notable changes to this project are documented here.
   this could happen on any sync with an Xcode source, whether or not the manifest
   had changed.
 
+## [0.4.1] - 2026-12-14
+
+### Security
+
+- Verify that a locked skill's commit matches the full Git commit ID requested
+  in the manifest. If they differ, `skl sync --locked` stops before installing
+  the skill. Review the manifest and run `skl sync` to refresh the pin.
+
 ## [0.4.0] - 2026-10-20
 
 ### Added
