@@ -4,8 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Upgrading from 0.4.x
+
+Existing version 3 locks work without conversion. Run `skl lock check` before
+syncing. Upgrade every machine that shares the lock before adding plugins.
+Plugin pins require lock version 4, which older releases cannot read.
+
 ### Added
 
+- `skl lock check [--json]` validates shared pins and active manifest coverage
+  offline. Malformed pins report the field and the expected and observed lengths.
 - `subdir` on a declared Git source limits wildcard discovery, `skills` lists, and
   alias references to one directory of the repository, so a repository that ships
   the same skills in sibling folders (such as one copy per agent) can be tracked as
@@ -42,6 +52,8 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- Commands that load the lock reject malformed Git and plugin commit IDs up front.
+- Sync totals separate enabled entries from OS and profile exclusions.
 - Name clashes between declarations name both sources and print the `exclude`
   line that keeps each copy, reporting every name two declarations share at once.
   Ambiguous names list each copy's directory and suggest the `subdir` or
@@ -49,6 +61,12 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A failed Xcode probe preserves working links when the developer selection is
+  broken. A failed Git launcher can no longer leave an empty app review in a plan.
+- Local-only locked syncs leave a missing lockfile alone. Running `skl profile`
+  without arguments leaves the machine's data directory untouched.
+- Full Git commit references must match the locked commit for skills and
+  plugins. This includes the skill pin fix from 0.4.1.
 - Xcode and other app exports no longer intermittently fail with `No such file or
   directory (os error 2)` when temporary files disappear during a live export scan.
   Completed exports still undergo strict validation before installation. In 0.4.0

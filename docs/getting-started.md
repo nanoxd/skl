@@ -31,7 +31,7 @@ brew 'nanoxd/skl/skl', trusted: true
 Or build from source with Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/nanoxd/skl --tag v0.4.1
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.0
 ```
 
 Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc) are attached to each
@@ -51,23 +51,47 @@ brew upgrade nanoxd/skl/skl
 
 ### Linux without Homebrew
 
-This example installs the x86_64 glibc build of v0.4.1 and checks the archive
-against the SHA-256 pinned in that release's Homebrew formula. It requires
-`curl`, `sha256sum`, `tar` and `install`. Put `~/.local/bin` on your PATH.
+This example installs the glibc build for x86_64 or ARM64. It checks the
+archive against the release checksum before extracting it. Both files come
+from the same release. The checksum detects corruption but does not authenticate
+the publisher. Put `~/.local/bin` on your PATH.
 
 ```sh
 (
   set -eu
+  case "$(uname -m)" in
+    x86_64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) echo "Unsupported architecture" >&2; exit 1 ;;
+  esac
   stage=$(mktemp -d)
   trap 'rm -rf "$stage"' EXIT
   cd "$stage"
-  archive=skl-x86_64-unknown-linux-gnu.tar.gz
-  curl -fLsS "https://github.com/nanoxd/skl/releases/download/v0.4.1/$archive" -o "$archive"
-  printf '%s  %s\n' a62e445bda1c6971fc48e2574121c33a5541c425d5fa201f14af81ca1227e17b "$archive" | sha256sum -c -
+  archive="skl-$arch-unknown-linux-gnu.tar.gz"
+  url="https://github.com/nanoxd/skl/releases/download/v0.5.0/$archive"
+  curl -fLsS "$url" -o "$archive"
+  curl -fLsS "$url.sha256" -o "$archive.sha256"
+  read -r expected filename extra < "$archive.sha256"
+  test "$filename" = "$archive" && test -z "$extra" || exit 1
+  actual=$(sha256sum "$archive")
+  test "${actual%% *}" = "$expected" || { echo "Checksum mismatch" >&2; exit 1; }
   tar -xzf "$archive" skl
   install -Dm755 skl "$HOME/.local/bin/skl"
 )
 ```
+
+## Upgrading from 0.4.x
+
+Keep a copy of `skills.toml` and `skills.lock` before upgrading. Version 3
+locks continue to work. Run `skl lock check` on each machine to check its
+active profile and OS, then `skl sync --locked` to install the pinned skills.
+Restore malformed pins from a known-good revision before syncing.
+
+Upgrade all machines sharing the files before adding [plugins](plugins.md).
+Plugin pins and saved plans containing plugins use version 4. Older releases
+cannot read them. To downgrade, first use `skl remove NAME` with 0.5.0 for each
+managed plugin on every machine where it was installed. Restore the previous
+manifest and lock together before running the older binary.
 
 ## Quick start
 
@@ -129,8 +153,7 @@ Git pins are downloadable. App snapshots require a local cache, so run
 `skl sync` once on machines that need those exports and review any lock changes.
 Different Xcode builds can produce different snapshots. Linux skips Xcode by default.
 
-Development builds include an unreleased `skl lock check` command to check
-pins and active source coverage offline. Skip this step on v0.4.1.
+Use `skl lock check` to check pins and active source coverage offline.
 
 Set a machine profile once with `skl profile set personal` if the manifest uses
 profiles. Routine syncs reuse the saved selection. Run `skl profile` to inspect

@@ -54,7 +54,7 @@ sync prints `xcode: app unavailable; skipping`, removes the Xcode links it owns,
 and keeps the lock entries and cached content for other machines. This is the same
 as any app whose command isn't installed.
 
-In development builds, a failed probe also checks `xcode-select -p` when
+A failed probe also checks `xcode-select -p` when
 there is no explicit selection. A broken override or a failure with a full
 Xcode selected preserves the last working links and reports the error.
 Check `xcode-select -p` and any `DEVELOPER_DIR` override. Open the selected

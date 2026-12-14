@@ -24,7 +24,7 @@ brew install nanoxd/skl/skl
 Or build from source with Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/nanoxd/skl --tag v0.4.1
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.0
 ```
 
 Or download a [prebuilt binary](https://github.com/nanoxd/skl/releases) for macOS
@@ -69,8 +69,9 @@ the pinned Git versions without changing the lockfile. For [Xcode](docs/xcode.md
 or other app exports, run a normal sync on a fresh machine to populate its cache.
 Linux skips Xcode by default.
 
-Development builds also support `skl lock check` for offline
-pin and coverage checks. This command is unavailable in v0.4.1.
+Run `skl lock check` to check pins and manifest coverage offline.
+[Upgrading from 0.4.x](docs/getting-started.md#upgrading-from-04x) explains
+when shared locks need version 4.
 
 ```sh
 skl update --dry-run --patch  # Review available updates
