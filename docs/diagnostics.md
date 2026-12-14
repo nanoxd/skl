@@ -10,9 +10,8 @@ Use `skl info NAME` to inspect one skill or plugin and `skl doctor` to check you
 
 [Diagnostics](#diagnostics) · [Content verification](#content-verification) · [JSON inspection](#json-inspection)
 
-## Checking a shared lockfile (unreleased)
+## Checking a shared lockfile
 
-This command requires a development build and is unavailable in v0.4.1.
 Run `skl lock check` before committing dotfiles or restoring another machine.
 It checks the format of all stored pins, including inactive ones, then checks
 the manifest for missing or stale pins and wildcard coverage on the current OS
