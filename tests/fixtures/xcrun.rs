@@ -15,9 +15,21 @@ fn main() {
     let exe = env::current_exe().unwrap();
     let root = exe.parent().unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["-p"] {
+        if root.join("no-tools").exists() { std::process::exit(2); }
+        if root.join("missing").exists() { println!("/Library/Developer/CommandLineTools"); }
+        else { println!("/Applications/Example.app/Contents/Developer"); }
+        return;
+    }
+    if root.join("expect-developer-dir").exists() {
+        assert_eq!(env::var_os("DEVELOPER_DIR").as_deref(), Some(root.canonicalize().unwrap().as_os_str()));
+    }
     if args == ["--find", "xcodebuild"] {
+        if root.join("no-tools").exists() { std::process::exit(1); }
+        if root.join("license").exists() { eprintln!("license pending"); std::process::exit(1); }
+        if root.join("invalid").exists() { eprintln!("invalid DEVELOPER_DIR path"); std::process::exit(1); }
         // A Mac with only the Command Line Tools has no xcodebuild.
-        if root.join("missing").exists() { eprintln!("xcrun: error: unable to find utility \"xcodebuild\""); std::process::exit(1); }
+        if root.join("missing").exists() { eprintln!("outil indisponible"); std::process::exit(1); }
         println!("{}", root.join("xcodebuild").display());
         return;
     }

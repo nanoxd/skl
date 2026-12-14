@@ -7054,3 +7054,73 @@ fn inspecting_profiles_does_not_create_machine_state() {
     env.ok(&["profile"]);
     assert!(!env.home.join(".local/share/skl").exists());
 }
+
+#[test]
+fn failed_xcode_probe_preserves_owned_links_and_reports_selection() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "working")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    let lock = fs::read(e.config("skills.lock")).unwrap();
+    fs::write(e.remotes.join("invalid"), "").unwrap();
+    let out = e.xcode(&["sync"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("xcode-select") && err.contains("invalid DEVELOPER_DIR"),
+        "{err}"
+    );
+    assert!(body(&e.codex("alpha")).contains("working"));
+    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+}
+
+#[test]
+fn failed_git_launcher_cannot_save_an_empty_app_review() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos','linux']\nskills = '*'\n");
+    e.export_xcode(&[("apple", "review me")], "Xcode 27");
+    std::os::unix::fs::symlink("/usr/bin/false", e.remotes.join("git")).unwrap();
+    let out = e.xcode(&["update", "--plan", "review.toml"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("git diff failed"));
+    assert!(!e.home.join("review.toml").exists());
+}
+
+#[test]
+fn xcode_explicit_selection_reaches_probe_export_and_version_and_preserves_links() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "working")], "Xcode 27");
+    fs::write(e.remotes.join("expect-developer-dir"), "").unwrap();
+    let selected = e.remotes.canonicalize().unwrap();
+    let sync = || e.xcode_with_selection(&["sync"], Some(&selected));
+    assert!(sync().status.success());
+    let lock = fs::read(e.config("skills.lock")).unwrap();
+    fs::write(e.remotes.join("missing"), "").unwrap();
+    let result = sync();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("DEVELOPER_DIR"));
+    assert!(body(&e.codex("alpha")).contains("working"));
+    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+}
+
+#[test]
+fn xcode_license_failure_preserves_links_but_absent_tools_skip() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "working")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    let lock = fs::read(e.config("skills.lock")).unwrap();
+    fs::write(e.remotes.join("license"), "").unwrap();
+    let result = e.xcode(&["sync"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("license pending"));
+    assert!(body(&e.codex("alpha")).contains("working"));
+    fs::remove_file(e.remotes.join("license")).unwrap();
+    fs::write(e.remotes.join("no-tools"), "").unwrap();
+    let result = e.xcode(&["sync"]);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("app unavailable"));
+    assert!(!e.codex("alpha").is_symlink());
+    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+}

@@ -197,10 +197,14 @@ fn run(
         tree_limit(cwd, true)?;
         if let Some(status) = process.0.try_wait()? {
             if !status.success() {
-                bail!(
-                    "command exited with {status}: {}",
+                // Read any final stderr without waiting on inherited pipes.
+                drain(&mut stderr, &mut errors)?;
+                return Err(anyhow::anyhow!(
+                    "{}",
                     String::from_utf8_lossy(&errors).trim()
-                );
+                ))
+                .context(status)
+                .context("command failed");
             }
             if out_done && err_done {
                 tree_limit(cwd, false)?;
@@ -211,21 +215,21 @@ fn run(
     }
 }
 
-/// Whether a probe command runs and exits successfully. A missing program is false.
-pub fn succeeds(argv: &[String], environment: &[&str]) -> Result<bool> {
+/// A missing executable is distinct from a failed probe.
+pub fn probe(argv: &[String], environment: &[&str]) -> Result<Option<String>> {
     let Some(program) = executable(&argv[0])? else {
-        return Ok(false);
+        return Ok(None);
     };
     let stage = tempfile::tempdir()?;
-    Ok(run(
+    let output = run(
         argv,
         &program,
         stage.path(),
         &stage.path().join("output"),
         30,
         environment,
-    )
-    .is_ok())
+    )?;
+    Ok(Some(String::from_utf8(output)?.trim().to_owned()))
 }
 
 /// Runs an export command that writes into `dest`, within `cwd`'s limits.
