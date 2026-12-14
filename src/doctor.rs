@@ -16,6 +16,7 @@ use crate::{
     sync,
 };
 
+#[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
     pub skill: Option<String>,

@@ -9,6 +9,7 @@ mod info;
 mod interactive;
 mod json;
 mod lock;
+mod lock_check;
 mod manifest;
 mod paths;
 mod plan;
@@ -204,6 +205,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect the shared lockfile offline
+    Lock {
+        #[command(subcommand)]
+        action: LockAction,
+    },
     /// Diagnose local installation problems without changing files or using the network
     Doctor {
         /// Emit one versioned JSON document
@@ -338,6 +344,16 @@ impl SkillOptions {
 }
 
 #[derive(Subcommand)]
+enum LockAction {
+    /// Check pins and manifest coverage without requiring an installation
+    Check {
+        /// Emit one versioned JSON document
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentAction {
     /// List supported harnesses and their global skills directories
     List,
@@ -368,6 +384,9 @@ fn main() -> ExitCode {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
     let json_command = match &cli.command {
+        Command::Lock {
+            action: LockAction::Check { json: true },
+        } => Some("lock check"),
         Command::List { json: true } => Some("list"),
         Command::Search { json: true, .. } => Some("search"),
         Command::Info { json: true, .. } => Some("info"),
@@ -414,6 +433,7 @@ fn run(cli: Cli) -> Result<bool> {
         | Command::Sync { dry_run: true, .. }
         | Command::Adopt { dry_run: true, .. }
         | Command::Profile { action: None }
+        | Command::Lock { .. }
         | Command::List { .. }
         | Command::Info { .. }
         | Command::Verify { .. }
@@ -432,6 +452,9 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Search { .. } | Command::Completions { .. } => {
             unreachable!("command handled before resolving machine paths")
         }
+        Command::Lock {
+            action: LockAction::Check { json },
+        } => lock_check::run(&paths, &active()?, json),
         Command::Sync {
             dry_run,
             force,

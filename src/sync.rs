@@ -132,16 +132,9 @@ fn run_inner(
     // aborts the run, preserving the entire previous installation.
     let mut repository_entries = BTreeMap::new();
     let mut repository_commits = BTreeMap::new();
-    if opts.locked
-        && old_lock.repositories.keys().any(|alias| {
-            !manifest.repositories.contains_key(alias) && !manifest.apps.contains_key(alias)
-        })
-    {
-        bail!("skills.lock contains removed wildcard sources; run `skl sync` without --locked");
-    }
     for (alias, group) in &manifest.repositories {
         let options = group.skill(alias, &manifest.agents, paths)?;
-        if !options.enabled(active) {
+        if opts.locked || !options.enabled(active) {
             if let Some(old) = old_lock.repositories.get(alias) {
                 repository_entries.insert(alias.clone(), old.clone());
             }
@@ -153,18 +146,6 @@ fn run_inner(
                 .get(alias)
                 .context("plan missing wildcard coverage")?;
             repository_entries.insert(alias.clone(), coverage.clone());
-        } else if opts.locked {
-            let old = old_lock.repositories.get(alias).with_context(|| {
-                format!(
-                    "source `{alias}` has no wildcard coverage; run `skl sync` without --locked"
-                )
-            })?;
-            if !crate::repositories::matches(group, old, &manifest.agents, paths)? {
-                bail!(
-                    "source `{alias}` wildcard coverage is out of date; run `skl sync` without --locked"
-                );
-            }
-            repository_entries.insert(alias.clone(), old.clone());
         } else {
             let (coverage, commit) =
                 crate::repositories::discover(git, group, &manifest.agents, paths).with_context(
@@ -180,24 +161,16 @@ fn run_inner(
             repository_entries.insert(alias.clone(), coverage);
         }
     }
-    crate::repositories::append(paths, &mut manifest, &repository_entries)?;
+    if opts.locked {
+        crate::lock_check::validate(paths, active, &mut manifest, &old_lock)?.finish()?;
+    } else {
+        crate::repositories::append(paths, &mut manifest, &repository_entries)?;
+    }
 
     // App sources export before anything changes. A failed export keeps each
     // member's previous snapshot, and a missing app skips its members.
     let mut app_entries = BTreeMap::new();
     let mut unavailable_apps = BTreeSet::new();
-    if opts.locked
-        && old_lock.commands.values().any(|entry| {
-            entry
-                .repository
-                .as_ref()
-                .is_some_and(|alias| !manifest.apps.contains_key(alias))
-        })
-    {
-        bail!(
-            "skills.lock contains skills from removed app sources; run `skl sync` without --locked"
-        );
-    }
     let explicit: BTreeSet<String> = manifest.skills.iter().map(|s| s.name.clone()).collect();
     for (alias, app) in &manifest.apps {
         let members: BTreeMap<String, CommandSkill> = old_lock
@@ -206,6 +179,26 @@ fn run_inner(
             .filter(|(_, entry)| entry.repository.as_deref() == Some(alias.as_str()))
             .map(|(name, entry)| (name.clone(), entry.clone()))
             .collect();
+        if opts.locked {
+            // The shared validator has already checked selection and provenance.
+            // Only an install needs the active members' local snapshots.
+            for (name, entry) in &members {
+                if app.targets(name).enabled(active)
+                    && !crate::export::stored(paths, name, entry)
+                        .join("SKILL.md")
+                        .is_file()
+                {
+                    bail!(
+                        "source `{alias}` exports are not cached for this selection; run `skl sync` without --locked"
+                    );
+                }
+            }
+            app_entries.extend(members);
+            if let Some(coverage) = old_lock.repositories.get(alias) {
+                repository_entries.insert(alias.clone(), coverage.clone());
+            }
+            continue;
+        }
         let selected: BTreeMap<String, CommandSkill> = members
             .iter()
             .filter(|(name, _)| app.selects(name))
@@ -262,40 +255,8 @@ fn run_inner(
                 repository_entries.insert(alias.clone(), coverage.clone());
             }
         } else if app.is_empty() {
-            if opts.locked && !members.is_empty() {
-                bail!(
-                    "skills.lock still contains source `{alias}` skills; run `skl sync` without --locked"
-                );
-            }
+            continue;
         } else if !requested {
-            app_entries.extend(selected);
-            keep_coverage(&mut repository_entries);
-        } else if opts.locked {
-            let coverage = app.coverage(alias, &old_lock.repositories);
-            let cached = app.skills.is_some() || coverage.is_some();
-            let mut names = app.names(alias, &old_lock.commands);
-            names.extend(
-                coverage
-                    .into_iter()
-                    .flat_map(|c| c.members.keys())
-                    .filter(|n| app.selects(n))
-                    .cloned(),
-            );
-            if !cached
-                || selected != members
-                || names.iter().any(|name| {
-                    !selected.get(name).is_some_and(|entry| {
-                        entry.producer == app.producer
-                            && crate::export::stored(paths, name, entry)
-                                .join("SKILL.md")
-                                .is_file()
-                    })
-                })
-            {
-                bail!(
-                    "source `{alias}` exports are not cached for this selection; run `skl sync` without --locked"
-                );
-            }
             app_entries.extend(selected);
             keep_coverage(&mut repository_entries);
         } else if opts.dry_run && !planning {
@@ -378,7 +339,9 @@ fn run_inner(
             }
         }
     }
-    crate::export::append(paths, &mut manifest, &app_entries, &unavailable_apps)?;
+    if !opts.locked {
+        crate::export::append(paths, &mut manifest, &app_entries, &unavailable_apps)?;
+    }
 
     // Excluded skills retain their lock entries across machines with different OSes
     // or profiles. Their owned links are removed by reconciliation below.
@@ -428,23 +391,6 @@ fn run_inner(
                     .is_some_and(|l| l.matches(origin))
         })
         .collect();
-
-    if opts.locked {
-        let mut drift: Vec<&str> = stale.iter().map(|(s, _)| s.name.as_str()).collect();
-        drift.extend(
-            old_lock
-                .skills
-                .keys()
-                .filter(|n| !manifest.skills.iter().any(|s| &s.name == *n))
-                .map(String::as_str),
-        );
-        if !drift.is_empty() {
-            bail!(
-                "skills.lock is out of date for {}: run `skl sync` without --locked",
-                drift.join(", ")
-            );
-        }
-    }
 
     // Resolve refs once per (url, ref) and fetch once per (url, commit).
     let refs: Vec<(String, Option<String>)> = if planned.is_some() {
@@ -634,9 +580,7 @@ fn run_inner(
             continue;
         }
         if opts.locked {
-            let entry = old
-                .filter(|e| e.producer == *origin)
-                .with_context(|| format!("{name}: command snapshot is not locked; run skl sync"))?;
+            let entry = old.context("validated command snapshot missing")?;
             let dir = crate::app::skill_dir(paths, name, entry);
             crate::export::Snapshot::capture(&dir)?
                 .verify(&entry.snapshot)
@@ -740,11 +684,7 @@ fn run_inner(
     {
         lock.version = crate::lock::VERSION;
     }
-    if !lock.plugins.is_empty() {
-        lock.version = crate::lock::PLUGINS;
-    } else if lock.version == crate::lock::PLUGINS {
-        lock.version = crate::lock::VERSION;
-    }
+    lock.version = lock.version_for_plugins();
 
     // A skill that failed keeps its previous lock entry, store content and links, so a
     // flaky network or a broken upstream never uninstalls something that worked.

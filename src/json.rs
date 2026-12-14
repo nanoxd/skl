@@ -21,6 +21,12 @@ pub(crate) fn emit(command: &str, status: &str, data: Value, diagnostics: Value)
 }
 
 pub fn error(command: &str, error: &anyhow::Error) {
+    if let Some(problems) = error.downcast_ref::<crate::lock_check::Problems>()
+        && let Ok(issues) = diagnostics(&problems.diagnostics)
+    {
+        let _ = emit(command, "error", Value::Null, issues);
+        return;
+    }
     // Strings and JSON values cannot fail serialization.
     let _ = emit(
         command,
@@ -85,11 +91,9 @@ pub fn info(paths: &Paths, active: &Active, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub fn doctor(paths: &Paths, active: &Active) -> Result<bool> {
-    let diagnostics = doctor::collect(paths, active)?;
-    let healthy = diagnostics.is_empty();
-    let diagnostics = diagnostics
-        .into_iter()
+pub(crate) fn diagnostics(issues: &[doctor::Diagnostic]) -> Result<Value> {
+    issues
+        .iter()
         .map(|d| {
             Ok(json!({
                 "code": d.code, "severity": "error", "skill": d.skill,
@@ -97,7 +101,13 @@ pub fn doctor(paths: &Paths, active: &Active) -> Result<bool> {
                 "message": d.message, "remedy": d.remedy,
             }))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
+}
+
+pub fn doctor(paths: &Paths, active: &Active) -> Result<bool> {
+    let issues = doctor::collect(paths, active)?;
+    let healthy = issues.is_empty();
     emit(
         "doctor",
         if healthy { "ok" } else { "unhealthy" },
@@ -105,7 +115,7 @@ pub fn doctor(paths: &Paths, active: &Active) -> Result<bool> {
             "active_profiles": active.names,
             "profile_source": active.from.to_string(),
         }),
-        json!(diagnostics),
+        diagnostics(&issues)?,
     )?;
     Ok(healthy)
 }

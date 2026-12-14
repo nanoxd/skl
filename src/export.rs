@@ -156,6 +156,18 @@ impl App {
             .filter(|c| c.source.is_empty() && c.producer.as_ref() == Some(&self.producer))
     }
 
+    /// Locked sync and offline checks must also catch missing snapshots
+    /// whose names are known only through wildcard coverage.
+    pub fn locked_names(&self, alias: &str, lock: &crate::lock::Lock) -> BTreeSet<String> {
+        let mut names: BTreeSet<_> = self.names(alias, &lock.commands).into_iter().collect();
+        if self.skills.is_none()
+            && let Some(coverage) = self.coverage(alias, &lock.repositories)
+        {
+            names.extend(coverage.members.keys().filter(|n| self.selects(n)).cloned());
+        }
+        names
+    }
+
     /// Members to install: the list, overrides, and wildcard members with a snapshot.
     /// A wildcard member missing a snapshot waits for an export rather than failing.
     pub fn names(&self, alias: &str, entries: &BTreeMap<String, CommandSkill>) -> Vec<String> {
