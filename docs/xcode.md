@@ -49,10 +49,16 @@ name out of the list, or adds it to `exclude` when the selection is `"*"`. Set
 
 Xcode defaults to `os = ["macos"]`, so Linux machines skip exporting and linking
 while preserving the lock entries. On a Mac, skl first runs `xcrun --find
-xcodebuild`. If that fails, as it does with only the Command Line Tools installed,
+xcodebuild`. When developer tools are absent or only the Command Line Tools are selected,
 sync prints `xcode: app unavailable; skipping`, removes the Xcode links it owns,
 and keeps the lock entries and cached content for other machines. This is the same
 as any app whose command isn't installed.
+
+In development builds, a failed probe also checks `xcode-select -p` when
+there is no explicit selection. A broken override or a failure with a full
+Xcode selected preserves the last working links and reports the error.
+Check `xcode-select -p` and any `DEVELOPER_DIR` override. Open the selected
+Xcode to finish licensing and first-launch setup, then retry `skl sync`.
 
 With Xcode installed, skl runs `xcrun agent skills export <staging-directory>`
 with the same limits as other app commands. The command gets a temporary `HOME`

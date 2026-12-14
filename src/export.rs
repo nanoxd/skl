@@ -60,12 +60,39 @@ impl Preset {
     /// Whether the app is installed. `xcrun` exists on every Mac, including those
     /// with only the Command Line Tools, so ask it for Xcode's own build tool.
     fn installed(self) -> Result<bool> {
-        match self {
-            Self::Xcode => crate::app::succeeds(
-                &["xcrun".into(), "--find".into(), "xcodebuild".into()],
-                self.environment(),
-            ),
+        let probe = crate::app::probe(
+            &["xcrun".into(), "--find".into(), "xcodebuild".into()],
+            self.environment(),
+        );
+        let error = match probe {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => return Ok(false),
+            Err(error) => error,
+        };
+
+        // An explicit selection is intentional. Never retire working links
+        // because that selection broke or Xcode needs first-launch setup.
+        if std::env::var_os("DEVELOPER_DIR").is_none() {
+            match crate::app::probe(&["xcode-select".into(), "-p".into()], &[]) {
+                Ok(Some(dir))
+                    if Path::new(&dir) == Path::new("/Library/Developer/CommandLineTools") =>
+                {
+                    return Ok(false);
+                }
+                // With no developer tools installed, the system xcrun stub
+                // fails and xcode-select reports no active directory.
+                Err(err)
+                    if err
+                        .downcast_ref::<std::process::ExitStatus>()
+                        .and_then(|s| s.code())
+                        == Some(2) =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
         }
+        Err(error).context("Xcode probe failed. Check DEVELOPER_DIR and xcode-select -p, then open Xcode to complete license and first-launch setup")
     }
 }
 
@@ -241,7 +268,12 @@ impl Export {
         }
         let stage = tempfile::tempdir().context("creating export staging directory")?;
         let root = stage.path().join("output");
-        crate::app::export(&app.producer, stage.path(), &root, environment)?;
+        let export = crate::app::export(&app.producer, stage.path(), &root, environment);
+        if app.preset == Some(Preset::Xcode) {
+            export.context("Xcode export failed. Check DEVELOPER_DIR and open the selected Xcode to finish license and first-launch setup")?;
+        } else {
+            export?;
+        }
         if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
             bail!("the export command must create its {{output}} directory");
         }
@@ -640,9 +672,14 @@ impl Snapshot {
             ])
             .current_dir(stage.path())
             .output()?;
-        if !matches!(output.status.code(), Some(0 | 1)) {
+        // A Git launcher can also exit 1 before running diff. Never save
+        // an empty review for a reported change.
+        if !matches!(output.status.code(), Some(0 | 1))
+            || (output.status.code() == Some(1) && output.stdout.is_empty())
+        {
             bail!(
-                "reviewing app snapshot: {}",
+                "reviewing app snapshot: git diff failed ({}): {}",
+                output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
         }
