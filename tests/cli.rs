@@ -1299,7 +1299,11 @@ fn os_filters_skip_git_and_local_skills_and_preserve_lock() {
     let preview = env.ok(&["--profile", "work", "sync", "--dry-run"]);
     assert!(preview.contains("links removed"));
     assert!(env.codex("notes").exists());
-    env.ok(&["--profile", "work", "sync", "--locked"]);
+    let summary = env.ok(&["--profile", "work", "sync", "--locked"]);
+    assert!(
+        summary.contains("0 skills enabled, 2 excluded"),
+        "{summary}"
+    );
     assert!(!env.codex("notes").exists());
     assert!(!env.codex("local").exists());
     assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
@@ -7032,4 +7036,21 @@ fn locked_sync_checks_explicit_skill_and_plugin_pins() {
             Some(wanted.as_str())
         );
     }
+}
+
+#[test]
+fn locked_local_sync_never_creates_a_lockfile() {
+    let env = Env::new();
+    write_skill(&env.home.join("local"), "local", "body");
+    env.write_manifest("[skills]\nlocal = { path = '~/local' }\n");
+    env.ok(&["sync", "--locked"]);
+    assert!(env.codex("local").is_symlink());
+    assert!(!env.config("skills.lock").exists());
+}
+
+#[test]
+fn inspecting_profiles_does_not_create_machine_state() {
+    let env = Env::new();
+    env.ok(&["profile"]);
+    assert!(!env.home.join(".local/share/skl").exists());
 }

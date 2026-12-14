@@ -852,16 +852,13 @@ fn run_inner(
     out.plugins += installs.changed;
 
     if !opts.dry_run {
-        if lock != old_lock || !paths.lock().exists() {
+        if !opts.locked && (lock != old_lock || !paths.lock().exists()) {
             lock.save(&paths.lock())?;
         }
         state.save(&paths.state())?;
         collect_garbage(paths, &lock, &state)?;
     }
-    Ok((
-        out.finish(manifest.skills.len(), manifest.plugins.len()),
-        lock,
-    ))
+    Ok((out.finish(&manifest, active), lock))
 }
 
 /// Summarizes how a skill's own files changed between two lock entries, as a
@@ -1320,7 +1317,14 @@ impl Report {
         eprintln!("! {message}");
     }
 
-    fn finish(&self, total: usize, plugins: usize) -> bool {
+    fn finish(&self, manifest: &manifest::Manifest, active: &Active) -> bool {
+        let total = manifest.skills.iter().filter(|s| s.enabled(active)).count();
+        let plugins = manifest
+            .plugins
+            .iter()
+            .filter(|p| p.enabled(active))
+            .count();
+        let excluded = manifest.skills.len() + manifest.plugins.len() - total - plugins;
         let mut parts = Vec::new();
         for (count, label) in [
             (self.added, "added"),
@@ -1339,6 +1343,9 @@ impl Report {
         if plugins > 0 {
             let noun = if plugins == 1 { "plugin" } else { "plugins" };
             skills = format!("{skills}, {plugins} {noun}");
+        }
+        if excluded > 0 {
+            skills.push_str(&format!(" enabled, {excluded} excluded by OS or profile"));
         }
         if parts.is_empty() && self.problems == 0 {
             println!("Up to date: {skills}");

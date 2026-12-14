@@ -413,6 +413,7 @@ fn run(cli: Cli) -> Result<bool> {
         | Command::Update { dry_run: true, .. }
         | Command::Sync { dry_run: true, .. }
         | Command::Adopt { dry_run: true, .. }
+        | Command::Profile { action: None }
         | Command::List { .. }
         | Command::Info { .. }
         | Command::Verify { .. }
