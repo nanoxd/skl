@@ -12,9 +12,8 @@ fn copy(source: &Path, dest: &Path) {
     }
 }
 fn main() {
-    // skl passes only DEVELOPER_DIR through, so it locates the fake Xcode's data.
-    let root = env::var_os("DEVELOPER_DIR").unwrap();
-    let root = Path::new(&root);
+    let exe = env::current_exe().unwrap();
+    let root = exe.parent().unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--find", "xcodebuild"] {
         // A Mac with only the Command Line Tools has no xcodebuild.

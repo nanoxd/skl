@@ -39,6 +39,7 @@ impl Env {
             .env_remove("SKL_CONFIG_DIR")
             .env_remove("SKL_DATA_DIR")
             .env_remove("SKL_PROFILE")
+            .env_remove("DEVELOPER_DIR")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .envs(vars.iter().copied())
             .output()
@@ -319,6 +320,32 @@ fn locked_fails_when_manifest_moves_ahead_of_lock() {
     let err = env.fails(&["sync", "--locked"]);
     assert!(err.contains("out of date for other"), "{err}");
     assert!(!env.claude("other").exists());
+}
+
+#[test]
+fn locked_sync_rejects_a_different_commit_for_an_explicit_sha() {
+    let e = Env::new();
+    let url = e.repo("notes", &[("", "notes")]);
+    let repo = e.remote("notes");
+    let wanted = git(&repo, &["rev-parse", "HEAD"]);
+    write_skill(&repo, "notes", "other revision");
+    let other = commit(&repo, "other");
+    e.write_manifest(&format!(
+        "[skills]\nnotes = {{ source = '{url}', ref = '{}' }}\n",
+        wanted.to_ascii_uppercase()
+    ));
+    let path = e.config("skills.lock");
+    let lock = format!(
+        "version = 3\n[skills.notes]\nsource = '{url}'\nref = '{}'\ncommit = '{other}'\n",
+        wanted.to_ascii_uppercase()
+    );
+    fs::write(&path, &lock).unwrap();
+    e.fails(&["sync", "--locked"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), lock);
+    assert!(!e.codex("notes").exists());
+    e.ok(&["sync"]);
+    assert!(body(&e.codex("notes")).contains("v1"));
+    e.ok(&["sync", "--locked"]);
 }
 
 #[test]
@@ -916,15 +943,28 @@ fn fake_xcrun() -> &'static Path {
 
 impl Env {
     fn xcode(&self, args: &[&str]) -> Output {
+        self.xcode_with_selection(args, None)
+    }
+
+    fn xcode_with_selection(&self, args: &[&str], selection: Option<&Path>) -> Output {
+        // Apple's git launcher also consults DEVELOPER_DIR. Keep the fixture
+        // data beside the executable so Git uses the real developer tools.
+        for name in ["xcrun", "xcode-select"] {
+            let tool = self.remotes.join(name);
+            if !tool.exists() {
+                fs::copy(fake_xcrun().join("xcrun"), &tool).unwrap();
+            }
+        }
         let path = std::env::join_paths(
-            std::iter::once(fake_xcrun().to_path_buf())
+            std::iter::once(self.remotes.clone())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        self.skl_with_env(
-            args,
-            &[("PATH", &path), ("DEVELOPER_DIR", self.remotes.as_os_str())],
-        )
+        let mut vars = vec![("PATH", path.as_os_str())];
+        if let Some(dir) = selection {
+            vars.push(("DEVELOPER_DIR", dir.as_os_str()));
+        }
+        self.skl_with_env(args, &vars)
     }
 
     fn export_xcode(&self, skills: &[(&str, &str)], version: &str) {
@@ -6944,4 +6984,52 @@ fn add_plugin_checks_every_agent_before_writing_the_entry() {
         )),
         "{stderr}"
     );
+}
+
+#[test]
+fn locked_sync_checks_explicit_skill_and_plugin_pins() {
+    for plugin in [false, true] {
+        let e = Env::new();
+        let (table, name, repo, url) = if plugin {
+            ("plugins", "pstack", "plugins", plugins_repo(&e))
+        } else {
+            (
+                "skills",
+                "notes",
+                "notes",
+                e.repo("notes", &[("", "notes")]),
+            )
+        };
+        let repo = e.remote(repo);
+        let wanted = git(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("extra"), "second revision").unwrap();
+        let other = commit(&repo, "other");
+        e.write_manifest(&format!(
+            "[{table}.{name}]\nsource = '{url}'\nref = '{}'\n",
+            wanted.to_ascii_uppercase()
+        ));
+        e.harness_ok(&["sync"]);
+        let path = e.config("skills.lock");
+        let valid = lock_toml(&e);
+        assert_eq!(valid[table][name]["commit"].as_str(), Some(wanted.as_str()));
+        let check = |lock: &toml::Table, expected: bool| {
+            fs::write(&path, toml::to_string(lock).unwrap()).unwrap();
+            let before = fs::read(&path).unwrap();
+            let log = e.fake("claude", "log");
+            assert_eq!(e.harness(&["sync", "--locked"]).status.success(), expected);
+            if !expected {
+                assert_eq!(e.fake("claude", "log"), log);
+            }
+            assert_eq!(before, fs::read(&path).unwrap());
+        };
+        check(&valid, true);
+        let mut mismatch = valid.clone();
+        mismatch[table][name]["commit"] = toml::Value::String(other);
+        check(&mismatch, false);
+        e.harness_ok(&["sync"]);
+        assert_eq!(
+            lock_toml(&e)[table][name]["commit"].as_str(),
+            Some(wanted.as_str())
+        );
+    }
 }
