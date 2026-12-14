@@ -369,6 +369,17 @@ fn repo_name(repo: &Path) -> String {
     key.rsplit('_').next().unwrap_or(key).to_string()
 }
 
+/// Named refs can move. A full commit ref already identifies the only valid pin.
+pub fn pin_matches(requested: Option<&str>, recorded: Option<&str>, commit: &str) -> bool {
+    match requested {
+        Some(sha) if is_full_sha(sha) => {
+            recorded.is_some_and(|r| sha.eq_ignore_ascii_case(r))
+                && sha.eq_ignore_ascii_case(commit)
+        }
+        _ => requested == recorded,
+    }
+}
+
 fn is_full_sha(value: &str) -> bool {
     value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
 }

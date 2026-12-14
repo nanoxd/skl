@@ -322,6 +322,32 @@ fn locked_fails_when_manifest_moves_ahead_of_lock() {
 }
 
 #[test]
+fn locked_sync_rejects_a_different_commit_for_an_explicit_sha() {
+    let e = Env::new();
+    let url = e.repo("notes", &[("", "notes")]);
+    let repo = e.remote("notes");
+    let wanted = git(&repo, &["rev-parse", "HEAD"]);
+    write_skill(&repo, "notes", "other revision");
+    let other = commit(&repo, "other");
+    e.write_manifest(&format!(
+        "[skills]\nnotes = {{ source = '{url}', ref = '{}' }}\n",
+        wanted.to_ascii_uppercase()
+    ));
+    let path = e.config("skills.lock");
+    let lock = format!(
+        "version = 3\n[skills.notes]\nsource = '{url}'\nref = '{}'\ncommit = '{other}'\n",
+        wanted.to_ascii_uppercase()
+    );
+    fs::write(&path, &lock).unwrap();
+    e.fails(&["sync", "--locked"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), lock);
+    assert!(!e.codex("notes").exists());
+    e.ok(&["sync"]);
+    assert!(body(&e.codex("notes")).contains("v1"));
+    e.ok(&["sync", "--locked"]);
+}
+
+#[test]
 fn follows_tags_and_branches() {
     let env = Env::new();
     let url = env.repo("notes", &[("", "notes")]);
