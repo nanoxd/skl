@@ -371,7 +371,18 @@ impl Lock {
                 lock.version
             );
         }
+        let mut problems = crate::lock_check::Problems::new(path);
+        for (name, entry) in &lock.skills {
+            crate::manifest::validate_name(name)?;
+            if !entry.subdir.is_empty()
+                && crate::manifest::directory(&entry.subdir)?.as_ref() != Some(&entry.subdir)
+            {
+                bail!("invalid directory for skill `{name}` in {}", path.display());
+            }
+            problems.commit("skills", name, &entry.commit);
+        }
         for (name, entry) in &lock.plugins {
+            problems.commit("plugins", name, &entry.commit);
             crate::manifest::validate_name(name)?;
             for (agent, dir) in &entry.subdirs {
                 if crate::plugins::Harness::named(agent).is_none()
@@ -408,15 +419,28 @@ impl Lock {
         }
         for (name, entry) in &lock.commands {
             crate::manifest::validate_name(name)?;
-            let digest = &entry.snapshot.digest;
-            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!(
-                    "invalid app snapshot digest for `{name}` in {}",
-                    path.display()
-                );
-            }
+            let field = match &entry.repository {
+                Some(alias) if lock.version <= 2 && alias == "xcode" => {
+                    format!("xcode.{name}.digest")
+                }
+                Some(alias) => format!("sources.{alias}.snapshots.{name}"),
+                None => format!("commands.{name}.snapshot.digest"),
+            };
+            problems.digest(name, field, &entry.snapshot.digest);
         }
+        problems.finish()?;
         Ok(lock)
+    }
+
+    /// Preserve legacy non-plugin versions until an unlocked sync upgrades them.
+    pub fn version_for_plugins(&self) -> u32 {
+        if !self.plugins.is_empty() {
+            PLUGINS
+        } else if self.version == PLUGINS {
+            VERSION
+        } else {
+            self.version
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

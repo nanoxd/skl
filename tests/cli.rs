@@ -1210,7 +1210,7 @@ fn xcode_locked_requires_verified_wildcard_coverage() {
     fs::remove_file(env.remotes.join("called")).unwrap();
     let result = env.xcode(&["sync", "--locked"]);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("not cached for this selection"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("wildcard coverage"));
     assert!(!env.remotes.join("called").exists());
     assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
     assert!(env.codex("alpha").exists());
@@ -6991,7 +6991,7 @@ fn add_plugin_checks_every_agent_before_writing_the_entry() {
 }
 
 #[test]
-fn locked_sync_checks_explicit_skill_and_plugin_pins() {
+fn lock_check_and_locked_sync_agree_on_versions_and_explicit_pins() {
     for plugin in [false, true] {
         let e = Env::new();
         let (table, name, repo, url) = if plugin {
@@ -7020,6 +7020,12 @@ fn locked_sync_checks_explicit_skill_and_plugin_pins() {
             fs::write(&path, toml::to_string(lock).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
             let log = e.fake("claude", "log");
+            let result = e.harness(&["lock", "check", "--json"]);
+            assert_eq!(result.status.success(), expected);
+            assert_eq!(
+                json_output(&result)["status"],
+                if expected { "ok" } else { "unhealthy" }
+            );
             assert_eq!(e.harness(&["sync", "--locked"]).status.success(), expected);
             if !expected {
                 assert_eq!(e.fake("claude", "log"), log);
@@ -7027,6 +7033,9 @@ fn locked_sync_checks_explicit_skill_and_plugin_pins() {
             assert_eq!(before, fs::read(&path).unwrap());
         };
         check(&valid, true);
+        let mut version = valid.clone();
+        version["version"] = toml::Value::Integer(if plugin { 3 } else { 4 });
+        check(&version, false);
         let mut mismatch = valid.clone();
         mismatch[table][name]["commit"] = toml::Value::String(other);
         check(&mismatch, false);
@@ -7123,4 +7132,130 @@ fn xcode_license_failure_preserves_links_but_absent_tools_skip() {
     assert!(String::from_utf8_lossy(&result.stdout).contains("app unavailable"));
     assert!(!e.codex("alpha").is_symlink());
     assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+}
+
+#[test]
+fn lock_check_reports_all_invalid_pins_even_for_inactive_sources() {
+    let e = Env::new();
+    e.write_manifest(&format!("[xcode]\nos = ['{}']\nskills = '*'\n", other_os()));
+    fs::write(
+        e.config("skills.lock"),
+        format!(
+            r#"version = 3
+[sources.xcode]
+command = ["xcrun"]
+timeout = 30
+version = "27"
+[sources.xcode.snapshots]
+xctrace = "{}"
+other = "{}"
+[skills.example]
+source = "owner/repo"
+commit = "abc"
+"#,
+            "a".repeat(63),
+            "z".repeat(64)
+        ),
+    )
+    .unwrap();
+    let before = verification_snapshot(&e.home);
+    for args in [
+        &["lock", "check", "--json"][..],
+        &["doctor", "--json"],
+        &["verify", "--json"],
+    ] {
+        let out = e.skl(args);
+        assert!(!out.status.success());
+        let v = json_output(&out);
+        let issues = v["diagnostics"].as_array().unwrap();
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues[0]["code"], "invalid-commit");
+        assert_eq!(issues[2]["skill"], "xctrace");
+        assert_eq!(issues[2]["code"], "invalid-digest");
+        assert_eq!(issues[2]["path"], e.config("skills.lock").to_str().unwrap());
+    }
+    let err = e.fails(&["sync", "--locked", "--dry-run"]);
+    assert!(
+        err.contains(
+            "sources.xcode.snapshots.xctrace expected 64 hexadecimal characters, found 63"
+        )
+    );
+    assert!(err.contains("Restore a known-good"));
+    assert_eq!(before, verification_snapshot(&e.home));
+}
+
+#[test]
+fn lock_check_needs_no_cache_tools_or_installation() {
+    let e = Env::new();
+    let url = e.repo("a", &[("a", "a")]);
+    e.write_manifest(&format!("[sources.group]\nsource = '{url}'\nskills = '*'\n[xcode]\nos = ['linux','macos']\nskills = '*'\n"));
+    e.export_xcode(&[("apple", "body")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    let clean = Env::new();
+    for file in ["skills.toml", "skills.lock"] {
+        fs::create_dir_all(clean.config("")).unwrap();
+        fs::copy(e.config(file), clean.config(file)).unwrap();
+    }
+    let before = verification_snapshot(&clean.home);
+    let out = clean.skl_with_env(
+        &["lock", "check", "--json"],
+        &[("PATH", clean.home.as_os_str())],
+    );
+    assert!(out.status.success());
+    assert_eq!(json_output(&out)["status"], "ok");
+    assert_eq!(before, verification_snapshot(&clean.home));
+    clean.write_manifest("[skills]\nb = 'acme/b'\n");
+    let out = clean.skl(&["lock", "check", "--json"]);
+    assert!(!out.status.success());
+    assert_eq!(json_output(&out)["status"], "unhealthy");
+    assert!(
+        clean
+            .fails(&["lock", "check"])
+            .contains("out of date for b (missing or stale pin)")
+    );
+}
+
+#[test]
+fn offline_lock_check_follows_profiles_and_rejects_missing_covered_snapshots() {
+    let e = Env::new();
+    e.write_manifest("[skills]\nwork = { source = 'example/work', profiles = ['work'] }\n");
+    e.ok(&["profile"]);
+    e.ok(&["lock", "check"]);
+    assert!(
+        e.fails(&["lock", "check", "--profile", "work"])
+            .contains("out of date for work (missing or stale pin)")
+    );
+    assert!(!e.home.join(".local/share/skl").exists());
+    e.write_manifest("[xcode]\nos = ['linux', 'macos']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "body")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    let path = e.config("skills.lock");
+    let mut lock: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    lock["sources"]["xcode"]["snapshots"]
+        .as_table_mut()
+        .unwrap()
+        .remove("alpha");
+    fs::write(path, toml::to_string(&lock).unwrap()).unwrap();
+    assert!(e.fails(&["lock", "check"]).contains("xcode.alpha"));
+    e.fails(&["sync", "--locked"]);
+}
+
+#[test]
+fn offline_and_locked_checks_detect_app_collisions_before_cache_checks() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos','linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "v1")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    fs::remove_dir_all(e.home.join(".local/share/skl/store")).unwrap();
+    e.ok(&["lock", "check"]);
+    assert!(e.fails(&["sync", "--locked"]).contains("not cached"));
+    e.write_manifest(
+        "[skills]\nalpha = { path = '~/other' }\n[xcode]\nos = ['macos','linux']\nskills = '*'\n",
+    );
+    for args in [["lock", "check"], ["sync", "--locked"]] {
+        assert!(
+            e.fails(&args)
+                .contains("conflicts with another declaration")
+        );
+    }
 }
