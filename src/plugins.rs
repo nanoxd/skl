@@ -402,7 +402,11 @@ impl LockedPlugin {
     /// Whether the commit still follows the manifest's source and ref.
     fn same_source(&self, plugin: &Plugin) -> bool {
         self.source == plugin.source
-            && self.git_ref == plugin.git_ref
+            && crate::git::pin_matches(
+                plugin.git_ref.as_deref(),
+                self.git_ref.as_deref(),
+                &self.commit,
+            )
             && self.plugin == plugin.plugin
     }
 }

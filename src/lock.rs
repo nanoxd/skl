@@ -337,7 +337,11 @@ impl LockedSkill {
     /// source, ref or subdir in the manifest makes skl resolve the skill again.
     pub fn matches(&self, origin: &GitOrigin) -> bool {
         self.source == origin.source
-            && self.git_ref == origin.git_ref
+            && crate::git::pin_matches(
+                origin.git_ref.as_deref(),
+                self.git_ref.as_deref(),
+                &self.commit,
+            )
             && match &origin.subdir {
                 Some(dir) => *dir == self.subdir,
                 // A name found outside a source's new `subdir` is looked up again.
