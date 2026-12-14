@@ -17,7 +17,7 @@ steps:
   - uses: actions/checkout@v7
   - uses: nanoxd/skl/.github/actions/setup-skl@main
     with:
-      version: v0.1.0
+      version: v0.4.1
   - run: skl sync --locked
 ```
 

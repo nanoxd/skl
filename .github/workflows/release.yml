@@ -82,10 +82,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ls -l dist
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file release-notes.md
-            gh release upload "$TAG" dist/* --clobber
+            # Rebuilds may have different hashes. Use only the published files
+            # for Homebrew and fail verification if an archive is missing.
+            gh release download "$TAG" --dir published
+            mv dist rebuilt
+            mv published dist
           else
             gh release create "$TAG" dist/* --title "$TAG" --notes-file release-notes.md --verify-tag
           fi

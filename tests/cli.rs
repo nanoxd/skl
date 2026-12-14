@@ -1424,6 +1424,46 @@ fn release_tag_must_match_the_package_version() {
 }
 
 #[test]
+fn release_rerun_uses_published_archives_for_the_formula() {
+    let tmp = TempDir::new().unwrap();
+    let workflow = include_str!("../.github/workflows/release.yml");
+    let script = workflow
+        .split("      - name: Create release\n")
+        .nth(1)
+        .unwrap()
+        .split("        run: |\n")
+        .nth(1)
+        .unwrap()
+        .split("      - name:")
+        .next()
+        .unwrap();
+    fs::create_dir(tmp.path().join("dist")).unwrap();
+    fs::write(tmp.path().join("dist/archive"), "rebuilt").unwrap();
+    let fake = r#"
+        gh() {
+            case "$*" in
+                "release view v1.2.3") return 0 ;;
+                "release download v1.2.3 --dir published")
+                    mkdir published
+                    printf original > published/archive ;;
+                *) exit 1 ;;
+            esac
+        }
+    "#;
+    let output = Command::new("bash")
+        .args(["-c", &format!("{fake}\n{script}")])
+        .current_dir(tmp.path())
+        .env("TAG", "v1.2.3")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dist/archive")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
 fn release_saves_to_advanced_branch_and_reruns_without_duplicate_commits() {
     let tmp = TempDir::new().unwrap();
     let remote = tmp.path().join("remote.git");
