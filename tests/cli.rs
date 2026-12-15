@@ -3812,22 +3812,30 @@ fn homebrew_checksums_preserve_standard_sha256_encoding() {
 
 #[test]
 fn homebrew_release_updates_all_archives_and_preserves_formula_test() {
-    use sha2::{Digest, Sha256};
     let tmp = TempDir::new().unwrap();
     let original = include_str!("../Formula/skl.rb");
+    // SHA-256 of each target name without a trailing newline, checked with sha256sum.
     let targets = [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-unknown-linux-gnu",
+        (
+            "aarch64-apple-darwin",
+            "602526fe5d0720f8fb8f60272c924a754eb90c461381908e5d8a5f04f6e504c0",
+        ),
+        (
+            "x86_64-apple-darwin",
+            "838636fb51c7c295f53ac0becfa66f4e7726c388af3fc9397e57c97f5f97c840",
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            "86bf552cb29f61118330fb817bc3819ddbade898c26ec8c0a3c825f4bc5e2e27",
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            "1bb87e07be9e52fc0dca53a1c0718fac23e8b4202b9c346e12f075762507a544",
+        ),
     ];
-    for target in targets {
+    for (target, hash) in targets {
         let archive = format!("skl-{target}.tar.gz");
         fs::write(tmp.path().join(&archive), target).unwrap();
-        let hash = Sha256::digest(target.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
         fs::write(
             tmp.path().join(format!("{archive}.sha256")),
             format!("{hash}  {archive}\n"),
@@ -3836,12 +3844,11 @@ fn homebrew_release_updates_all_archives_and_preserves_formula_test() {
     }
     let updated = release_homebrew::update(original, "v99.0.0", tmp.path()).unwrap();
     assert_eq!(updated.matches("/v99.0.0/").count(), 4);
-    for target in targets {
-        let hash = Sha256::digest(target.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        assert!(updated.contains(&format!("sha256 \"{hash}\"")));
+    for (target, hash) in targets {
+        let url = format!("/v99.0.0/skl-{target}.tar.gz\"");
+        let mut lines = updated.lines();
+        lines.find(|line| line.ends_with(&url)).unwrap();
+        assert_eq!(lines.next().unwrap().trim(), format!("sha256 \"{hash}\""));
     }
     assert_eq!(
         updated.split("  def install").nth(1),
@@ -3874,10 +3881,8 @@ fn homebrew_release_updates_all_archives_and_preserves_formula_test() {
     let path = tmp.path().join(archive);
     fs::write(&path, "corrupt").unwrap();
     assert!(release_homebrew::update(original, "v99.0.0", tmp.path()).is_err());
-    let hash = Sha256::digest(b"corrupt")
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    // Match the corrupt bytes so only the filename is wrong.
+    let hash = "11d510e067d2cdcd7559bd86d27a2f4c20babd43670346b97af99b522c1f0075";
     fs::write(
         tmp.path().join(format!("{archive}.sha256")),
         format!("{hash}  wrong.tar.gz\n"),
