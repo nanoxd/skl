@@ -149,12 +149,23 @@ impl Plan {
             changes: &'a BTreeMap<String, String>,
             app_snapshots: &'a BTreeMap<String, crate::export::Snapshot>,
         }
+        // A new plan field needs an explicit checksum decision. Version is
+        // checked separately and the checksum cannot cover itself.
+        let Self {
+            version: _,
+            context,
+            names,
+            target,
+            changes,
+            app_snapshots,
+            checksum: _,
+        } = self;
         let payload = Payload {
-            context: &self.context,
-            names: &self.names,
-            target: &self.target,
-            changes: &self.changes,
-            app_snapshots: &self.app_snapshots,
+            context,
+            names,
+            target,
+            changes,
+            app_snapshots,
         };
         Ok(Sha256::digest(toml::to_string(&payload)?.as_bytes())
             .iter()

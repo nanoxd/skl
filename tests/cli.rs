@@ -3338,8 +3338,11 @@ fn search_json_is_versioned_and_ignores_invalid_local_configuration() {
     assert_eq!(value["command"], "search");
     assert_eq!(value["status"], "ok");
     assert_eq!(
-        value["data"]["skills"][0]["install_command"],
-        "skl add example/repo --skill=review"
+        value["data"]["skills"][0],
+        serde_json::json!({
+            "name": "review", "source": "example/repo", "installs": 12,
+            "install_command": "skl add example/repo --skill=review"
+        })
     );
     server.join().unwrap();
     assert_eq!(

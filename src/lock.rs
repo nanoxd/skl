@@ -102,9 +102,14 @@ impl Source {
     }
 
     fn set_producer(&mut self, producer: &CommandOrigin) {
-        self.command = Some(producer.command.clone());
-        self.version_command = producer.version_command.clone();
-        self.timeout = Some(producer.timeout);
+        let CommandOrigin {
+            command,
+            version_command,
+            timeout,
+        } = producer;
+        self.command = Some(command.clone());
+        self.version_command = version_command.clone();
+        self.timeout = Some(*timeout);
     }
 }
 
@@ -210,8 +215,14 @@ impl TryFrom<Stored> for Lock {
 
 impl From<Lock> for Stored {
     fn from(lock: Lock) -> Self {
-        let mut sources: BTreeMap<String, Source> = lock
-            .repositories
+        let Lock {
+            version,
+            commands: entries,
+            repositories,
+            skills,
+            plugins,
+        } = lock;
+        let mut sources: BTreeMap<String, Source> = repositories
             .into_iter()
             .map(|(alias, coverage)| {
                 let mut source = Source {
@@ -229,7 +240,7 @@ impl From<Lock> for Stored {
             .collect();
         let mut commands = BTreeMap::new();
         let mut members: BTreeMap<String, Vec<(String, CommandSkill)>> = BTreeMap::new();
-        for (name, entry) in lock.commands {
+        for (name, entry) in entries {
             match entry.repository.clone() {
                 Some(alias) => members.entry(alias).or_default().push((name, entry)),
                 None => {
@@ -273,13 +284,13 @@ impl From<Lock> for Stored {
             source.version = version;
         }
         Self {
-            version: lock.version,
+            version,
             commands,
             sources,
             repositories: BTreeMap::new(),
             xcode_all_complete: false,
-            skills: lock.skills,
-            plugins: lock.plugins,
+            skills,
+            plugins,
             xcode: BTreeMap::new(),
         }
     }

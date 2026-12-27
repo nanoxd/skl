@@ -100,20 +100,24 @@ pub fn run(query: &[String], owner: Option<&str>, limit: u16, as_json: bool) -> 
     let response: Response = serde_json::from_slice(&body)
         .map_err(|error| anyhow::anyhow!("invalid search response at line {}, column {}: expected skills with name, source and nonnegative integer installs", error.line(), error.column()))?;
     let mut skills = Vec::new();
-    for skill in response.skills {
+    for RemoteSkill {
+        name,
+        source,
+        installs,
+    } in response.skills
+    {
         // Never echo arbitrary remote terminal sequences or turn them into commands.
         // Validate the original identity instead of sanitizing it into a different skill.
-        if !valid_source(&skill.source)
-            || skill.name.len() > 200
-            || crate::manifest::validate_name(&skill.name).is_err()
+        if !valid_source(&source)
+            || name.len() > 200
+            || crate::manifest::validate_name(&name).is_err()
         {
             bail!(
                 "invalid search result: expected a GitHub owner/repository and a valid skill name"
             );
         }
         if owner.as_ref().is_some_and(|owner| {
-            !skill
-                .source
+            !source
                 .split('/')
                 .next()
                 .unwrap()
@@ -122,10 +126,10 @@ pub fn run(query: &[String], owner: Option<&str>, limit: u16, as_json: bool) -> 
             continue;
         }
         skills.push(Skill {
-            install_command: format!("skl add {} --skill={}", skill.source, skill.name),
-            name: skill.name,
-            source: skill.source,
-            installs: skill.installs,
+            install_command: format!("skl add {source} --skill={name}"),
+            name,
+            source,
+            installs,
         });
     }
     skills.sort_by(|a, b| {
