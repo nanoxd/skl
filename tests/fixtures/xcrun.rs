@@ -23,6 +23,8 @@ fn main() {
     }
     if root.join("expect-developer-dir").exists() {
         assert_eq!(env::var_os("DEVELOPER_DIR").as_deref(), Some(root.canonicalize().unwrap().as_os_str()));
+    } else {
+        assert!(env::var_os("DEVELOPER_DIR").is_none(), "fixture must not override Apple Git's developer selection");
     }
     if args == ["--find", "xcodebuild"] {
         if root.join("no-tools").exists() { std::process::exit(1); }

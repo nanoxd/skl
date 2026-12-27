@@ -6410,6 +6410,11 @@ fn fake_harness() -> &'static Path {
 impl Env {
     /// Runs skl with fake versions of the named harness CLIs and never a real one.
     fn with_harnesses(&self, programs: &[&str], args: &[&str]) -> Output {
+        let bin = self.harness_bin(programs, &std::env::var_os("PATH").unwrap());
+        self.skl_with_env(args, &[("PATH", bin.as_os_str())])
+    }
+
+    fn harness_bin(&self, programs: &[&str], inherited: &std::ffi::OsStr) -> PathBuf {
         let bin = self.remotes.join(format!("bin-{}", programs.join("-")));
         fs::create_dir_all(&bin).unwrap();
         for program in programs {
@@ -6418,12 +6423,19 @@ impl Env {
                 std::os::unix::fs::symlink(fake_harness().join("harness"), link).unwrap();
             }
         }
-        // Keep git and tar, but drop any directory holding a real agent CLI.
-        let inherited = std::env::var_os("PATH").unwrap();
-        let system = std::env::split_paths(&inherited)
-            .filter(|dir| !dir.join("claude").exists() && !dir.join("codex").exists());
-        let path = std::env::join_paths(std::iter::once(bin).chain(system)).unwrap();
-        self.skl_with_env(args, &[("PATH", path.as_os_str())])
+        // Git and tar can share a directory with a real agent. Expose only
+        // the tools the fixture needs, even when testing a missing harness.
+        for tool in ["git", "tar"] {
+            let link = bin.join(tool);
+            if !link.exists() {
+                let source = std::env::split_paths(inherited)
+                    .map(|dir| dir.join(tool))
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("missing {tool} on PATH"));
+                std::os::unix::fs::symlink(std::path::absolute(source).unwrap(), link).unwrap();
+            }
+        }
+        bin
     }
 
     fn harness(&self, args: &[&str]) -> Output {
@@ -6661,8 +6673,11 @@ fn plugin_install_failures_and_missing_harnesses_keep_what_worked() {
     let env = Env::new();
     let url = plugins_repo(&env);
     env.write_manifest(&format!("[plugins.pstack]\nsource = '{url}'\n"));
-    // Without codex on PATH, Claude Code still gets the plugin.
-    let out = env.with_harnesses(&["claude"], &["sync"]);
+    // Start with Git, tar and both fake agents in the same directory.
+    // Hiding Codex must still leave Git and tar available for the first fetch.
+    let shared = env.harness_bin(&["claude", "codex"], &std::env::var_os("PATH").unwrap());
+    let bin = env.harness_bin(&["claude"], shared.as_os_str());
+    let out = env.skl_with_env(&["sync"], &[("PATH", bin.as_os_str())]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
