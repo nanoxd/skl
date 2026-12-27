@@ -133,15 +133,22 @@ pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) 
                         );
                         let target = paths
                             .store()
-                            .join(git::cache_key(&origin.url))
+                            .join(git::cache_key(&origin.repo.url))
                             .join(&entry.commit)
                             .join(sync::store_name(&entry.subdir));
                         observation.path = Some(std::path::absolute(&target)?);
                         // Keep baseline exports outside persistent data, even when data doesn't exist.
                         let temporary = tempfile::tempdir()?;
                         let baseline = temporary.path().join("baseline");
-                        git.export_cached(&origin.url, &entry.commit, &entry.subdir, &baseline)
-                            .context("locked Git baseline is unavailable in the existing repository cache")?;
+                        git.export_cached(
+                            &origin.repo.url,
+                            &entry.commit,
+                            &entry.subdir,
+                            &baseline,
+                        )
+                        .context(
+                            "locked Git baseline is unavailable in the existing repository cache",
+                        )?;
                         let expected = tree(&baseline)?;
                         ensure_directory_chain(&paths.store(), &target)?;
                         compare(&expected, &tree(&target)?)
@@ -300,14 +307,14 @@ fn verify_plugin(
     };
     // Folders shared by several agents are checked once.
     let mut folders: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for harness in &plugin.agents {
+    for harness in &plugin.targets.agents {
         if let Some(dir) = entry.subdirs.get(harness.id()) {
             folders.entry(dir).or_default().push(harness.id().into());
         }
     }
     let mut out = Vec::new();
     for (dir, agents) in folders {
-        let target = crate::plugins::store_dir(paths, &plugin.url, &entry.commit, dir);
+        let target = crate::plugins::store_dir(paths, &plugin.repo.url, &entry.commit, dir);
         let mut copies = Vec::new();
         if agents.iter().any(|a| a == "cursor")
             && let Some(record) = state
@@ -319,7 +326,7 @@ fn verify_plugin(
         let temporary = tempfile::tempdir()?;
         let baseline = temporary.path().join("baseline");
         let expected = git
-            .export_cached(&plugin.url, &entry.commit, dir, &baseline)
+            .export_cached(&plugin.repo.url, &entry.commit, dir, &baseline)
             .context("locked Git baseline is unavailable in the existing repository cache")
             .and_then(|()| tree(&baseline));
         for (path, agents, in_store) in std::iter::once((target, agents.clone(), true)).chain(

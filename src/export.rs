@@ -8,10 +8,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use crate::agents::Agent;
 use crate::git;
 use crate::lock::{CommandSkill, Provenance};
-use crate::manifest::{self, CommandOrigin, Manifest, Origin, Skill};
+use crate::manifest::{self, CommandOrigin, Manifest, Origin, Skill, Targets};
 use crate::paths::Paths;
 use crate::repositories::Coverage;
 
@@ -93,20 +92,6 @@ impl Preset {
             }
         }
         Err(error).context("Xcode probe failed. Check DEVELOPER_DIR and xcode-select -p, then open Xcode to complete license and first-launch setup")
-    }
-}
-
-/// Where a member installs: the source's settings or its own override.
-#[derive(Clone)]
-pub struct Targets {
-    pub agents: Vec<Agent>,
-    pub profiles: Vec<String>,
-    pub os: Vec<String>,
-}
-
-impl Targets {
-    pub fn enabled(&self, active: &crate::profile::Active) -> bool {
-        manifest::matches_os(&self.os) && active.includes(&self.profiles)
     }
 }
 
@@ -232,9 +217,7 @@ pub fn append(
             members.push(Skill {
                 name,
                 origin: Origin::Local(dir),
-                agents: targets.agents.clone(),
-                profiles: targets.profiles.clone(),
-                os: targets.os.clone(),
+                targets: targets.clone(),
                 group: Some(alias.clone()),
             });
         }

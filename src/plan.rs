@@ -74,6 +74,7 @@ impl Context {
             destinations.insert(
                 format!("source:{alias}"),
                 skill
+                    .targets
                     .agents
                     .iter()
                     .map(|a| absolute(&a.dir))
@@ -99,6 +100,7 @@ impl Context {
             destinations.insert(
                 format!("skill:{}", skill.name),
                 skill
+                    .targets
                     .agents
                     .iter()
                     .map(|a| absolute(&a.dir))
@@ -386,6 +388,7 @@ impl Plan {
         for skill in &manifest.skills {
             protected.extend(
                 skill
+                    .targets
                     .agents
                     .iter()
                     .map(|a| absolute(&a.dir))

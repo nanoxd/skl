@@ -161,7 +161,7 @@ pub fn collect(paths: &Paths, active: &Active) -> Result<Vec<Diagnostic>> {
     let mut expected = BTreeMap::new();
     let mut selected = BTreeSet::new();
     for skill in manifest.skills.iter().filter(|s| s.enabled(active)) {
-        for agent in &skill.agents {
+        for agent in &skill.targets.agents {
             selected.insert(agent.dir.join(&skill.name));
         }
         let (target, cached) = match &skill.origin {
@@ -189,7 +189,7 @@ pub fn collect(paths: &Paths, active: &Active) -> Result<Vec<Diagnostic>> {
                 (
                     paths
                         .store()
-                        .join(git::cache_key(&origin.url))
+                        .join(git::cache_key(&origin.repo.url))
                         .join(&entry.commit)
                         .join(sync::store_name(&entry.subdir)),
                     true,
@@ -224,7 +224,7 @@ pub fn collect(paths: &Paths, active: &Active) -> Result<Vec<Diagnostic>> {
                 },
             );
         }
-        for agent in &skill.agents {
+        for agent in &skill.targets.agents {
             let link = agent.dir.join(&skill.name);
             if link != target {
                 expected.insert(link, (target.clone(), skill.name.clone()));

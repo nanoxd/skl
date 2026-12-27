@@ -142,7 +142,7 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
     for skill in sorted {
         // Keep the same health/exit criteria as the human list command.
         if skill.enabled(active) {
-            for agent in &skill.agents {
+            for agent in &skill.targets.agents {
                 let link = agent.dir.join(&skill.name);
                 if !(link.is_symlink() && link.join("SKILL.md").is_file()) {
                     diagnostics.push(json!({
@@ -169,7 +169,7 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
     for agent in manifest
         .agents
         .iter()
-        .chain(manifest.skills.iter().flat_map(|s| &s.agents))
+        .chain(manifest.skills.iter().flat_map(|s| &s.targets.agents))
     {
         if !seen.insert(agent.dir.clone()) {
             continue;

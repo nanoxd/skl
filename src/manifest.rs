@@ -34,20 +34,32 @@ pub fn matches_os(os: &[String]) -> bool {
     os.is_empty() || os.iter().any(|name| name == std::env::consts::OS)
 }
 
+/// Resolved installation settings shared by skills, app members and plugins.
+#[derive(Clone)]
+pub struct Targets<A = Agent> {
+    pub agents: Vec<A>,
+    /// Empty means every machine.
+    pub profiles: Vec<String>,
+    pub os: Vec<String>,
+}
+
+impl<A> Targets<A> {
+    pub fn enabled(&self, active: &crate::profile::Active) -> bool {
+        matches_os(&self.os) && active.includes(&self.profiles)
+    }
+}
+
 pub struct Skill {
     pub name: String,
     pub origin: Origin,
-    pub agents: Vec<Agent>,
-    /// Profiles this skill installs under. Empty means every machine.
-    pub profiles: Vec<String>,
-    pub os: Vec<String>,
+    pub targets: Targets,
     /// The declared source this skill comes from, if any.
     pub group: Option<String>,
 }
 
 impl Skill {
     pub fn enabled(&self, active: &crate::profile::Active) -> bool {
-        matches_os(&self.os) && active.includes(&self.profiles)
+        self.targets.enabled(active)
     }
 }
 
@@ -68,11 +80,16 @@ pub struct CommandOrigin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct GitOrigin {
+pub struct GitSource {
     /// The source as written in the manifest, recorded in the lock.
     pub source: String,
     pub url: String,
     pub git_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GitOrigin {
+    pub repo: GitSource,
     /// Directory inside the repo holding SKILL.md. Discovered by name when unset.
     pub subdir: Option<String>,
     /// The declared source's `subdir`: name lookups only search beneath it.
@@ -190,9 +207,11 @@ pub(crate) fn parse_skill(
             return Ok(Skill {
                 name: name.into(),
                 origin,
-                agents: default_agents.to_vec(),
-                profiles: Vec::new(),
-                os: Vec::new(),
+                targets: Targets {
+                    agents: default_agents.to_vec(),
+                    profiles: Vec::new(),
+                    os: Vec::new(),
+                },
                 group: None,
             });
         }
@@ -296,9 +315,11 @@ pub(crate) fn parse_skill(
     Ok(Skill {
         name: name.into(),
         origin,
-        agents,
-        profiles,
-        os,
+        targets: Targets {
+            agents,
+            profiles,
+            os,
+        },
         group: None,
     })
 }
@@ -311,9 +332,11 @@ fn git_origin(source: String, git_ref: Option<String>, subdir: Option<String>) -
         None => None,
     };
     Ok(Origin::Git(GitOrigin {
-        source,
-        url,
-        git_ref,
+        repo: GitSource {
+            source,
+            url,
+            git_ref,
+        },
         subdir,
         scope: None,
     }))

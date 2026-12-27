@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 use crate::agents::Agent;
-use crate::export::{App, Preset, Targets};
+use crate::export::{App, Preset};
 use crate::git::Git;
-use crate::manifest::{self, Manifest, Origin, Skill};
+use crate::manifest::{self, Manifest, Origin, Skill, Targets};
 use crate::paths::Paths;
 
 /// The tables that declare sources. `[repositories]` is the name 0.2.0 published.
@@ -643,11 +643,7 @@ fn app_repository(
         preset,
         skills,
         exclude,
-        defaults: Targets {
-            agents: template.agents,
-            profiles: template.profiles,
-            os: template.os,
-        },
+        defaults: template.targets,
         overrides: BTreeMap::new(),
     })
 }
@@ -671,6 +667,7 @@ fn member_targets(
     let mut probe = options.clone();
     probe.insert("path".into(), Value::String(".".into()));
     let parsed = manifest::parse_skill(name, Value::Table(probe), agents, paths)?;
+    let parsed = parsed.targets;
     let mut targets = defaults.clone();
     if options.contains_key("agents") {
         targets.agents = parsed.agents;
@@ -694,8 +691,8 @@ pub fn discover(
     let Origin::Git(origin) = skill.origin else {
         unreachable!()
     };
-    let commit = git.resolve(&origin.url, origin.git_ref.as_deref())?;
-    let repo = git.ensure_commit(&origin.url, &commit)?;
+    let commit = git.resolve(&origin.repo.url, origin.repo.git_ref.as_deref())?;
+    let repo = git.ensure_commit(&origin.repo.url, &commit)?;
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for candidate in git.candidates_under(&repo, &commit, origin.scope.as_deref())? {
         manifest::validate_name(&candidate.name)?;
@@ -732,8 +729,8 @@ pub fn discover(
         .collect();
     Ok((
         Coverage {
-            source: origin.source,
-            git_ref: origin.git_ref,
+            source: origin.repo.source,
+            git_ref: origin.repo.git_ref,
             subdir: origin.scope,
             producer: None,
             members,
@@ -780,7 +777,7 @@ pub fn conflict(
         None => format!("source `{alias}`"),
     };
     let other_location = match &other.origin {
-        Origin::Git(origin) => Some(origin.source.clone()),
+        Origin::Git(origin) => Some(origin.repo.source.clone()),
         Origin::Command(origin) => Some(origin.command[0].clone()),
         Origin::Local(dir) | Origin::OptionalLocal(dir) if other.group.is_none() => {
             Some(paths.tilde(dir))
@@ -887,8 +884,8 @@ pub fn matches(
     let Origin::Git(origin) = skill.origin else {
         unreachable!()
     };
-    Ok(origin.source == coverage.source
-        && origin.git_ref == coverage.git_ref
+    Ok(origin.repo.source == coverage.source
+        && origin.repo.git_ref == coverage.git_ref
         && origin.scope == coverage.subdir)
 }
 
@@ -930,7 +927,7 @@ pub fn append(
         };
         clashes.push(Clash {
             alias: skill.group.clone().expect("a wildcard member has a source"),
-            location: Some(origin.source.clone()),
+            location: Some(origin.repo.source.clone()),
             name: skill.name.clone(),
             other,
         });

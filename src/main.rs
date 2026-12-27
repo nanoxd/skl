@@ -1386,7 +1386,11 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
         .map(|s| s.name.len())
         .max()
         .unwrap_or(0);
-    if manifest.skills.iter().any(|s| !s.profiles.is_empty()) {
+    if manifest
+        .skills
+        .iter()
+        .any(|s| !s.targets.profiles.is_empty())
+    {
         let names = if active.names.is_empty() {
             "none".to_string()
         } else {
@@ -1427,12 +1431,13 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
                         || "not locked".to_string(),
                         |l| {
                             let commit = &l.commit[..7.min(l.commit.len())];
-                            o.git_ref
+                            o.repo
+                                .git_ref
                                 .as_ref()
                                 .map_or(commit.to_string(), |r| format!("{r} {commit}"))
                         },
                     );
-                (o.source.clone(), version)
+                (o.repo.source.clone(), version)
             }
             Origin::Local(dir) | Origin::OptionalLocal(dir) => {
                 match export::member(&lock, &skill.name) {
@@ -1444,12 +1449,13 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
                 }
             }
         };
-        let status = if !manifest::matches_os(&skill.os) {
-            format!("  (only on {})", skill.os.join(", "))
-        } else if !active.includes(&skill.profiles) {
-            format!("  (only for {})", skill.profiles.join(", "))
+        let status = if !manifest::matches_os(&skill.targets.os) {
+            format!("  (only on {})", skill.targets.os.join(", "))
+        } else if !active.includes(&skill.targets.profiles) {
+            format!("  (only for {})", skill.targets.profiles.join(", "))
         } else {
             let missing: Vec<&str> = skill
+                .targets
                 .agents
                 .iter()
                 .filter(|a| {
@@ -1484,16 +1490,17 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
                 |e| {
                     let commit = &e.commit[..7.min(e.commit.len())];
                     plugin
+                        .repo
                         .git_ref
                         .as_ref()
                         .map_or(commit.to_string(), |r| format!("{r} {commit}"))
                 },
             );
             let report = plugins::report(paths, active, plugin, &lock, &installed)?;
-            let status = if !manifest::matches_os(&plugin.os) {
-                format!("  (only on {})", plugin.os.join(", "))
-            } else if !active.includes(&plugin.profiles) {
-                format!("  (only for {})", plugin.profiles.join(", "))
+            let status = if !manifest::matches_os(&plugin.targets.os) {
+                format!("  (only on {})", plugin.targets.os.join(", "))
+            } else if !active.includes(&plugin.targets.profiles) {
+                format!("  (only for {})", plugin.targets.profiles.join(", "))
             } else {
                 let mut notes = Vec::new();
                 let missing: Vec<&str> = report
@@ -1528,7 +1535,7 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
             };
             println!(
                 "  {:<width$}  {version:<18} {}{status}",
-                plugin.name, plugin.source
+                plugin.name, plugin.repo.source
             );
         }
     }
@@ -1540,7 +1547,7 @@ fn list(paths: &Paths, active: &Active) -> Result<bool> {
     let agents = manifest
         .agents
         .iter()
-        .chain(manifest.skills.iter().flat_map(|s| &s.agents))
+        .chain(manifest.skills.iter().flat_map(|s| &s.targets.agents))
         .filter(|a| seen.insert(a.dir.clone()));
     let mut unmanaged = Vec::new();
     for agent in agents {

@@ -227,16 +227,12 @@ fn parse_json(output: &str) -> Result<serde_json::Value> {
 pub struct Plugin {
     /// The manifest key.
     pub name: String,
-    pub source: String,
-    pub url: String,
-    pub git_ref: Option<String>,
+    pub repo: manifest::GitSource,
     /// The plugin's name in the repository's marketplace.
     pub plugin: String,
     /// Folders set in the manifest: one for every agent, or one per agent.
     pub subdir: Subdir,
-    pub agents: Vec<Harness>,
-    pub profiles: Vec<String>,
-    pub os: Vec<String>,
+    pub targets: manifest::Targets<Harness>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,7 +255,7 @@ impl Subdir {
 
 impl Plugin {
     pub fn enabled(&self, active: &crate::profile::Active) -> bool {
-        manifest::matches_os(&self.os) && active.includes(&self.profiles)
+        self.targets.enabled(active)
     }
 }
 
@@ -374,14 +370,14 @@ pub fn parse_one(
     };
     Ok(Plugin {
         name: name.to_owned(),
-        source: origin.source,
-        url: origin.url,
-        git_ref: origin.git_ref,
+        repo: origin.repo,
         plugin,
         subdir,
-        agents,
-        profiles: skill.profiles,
-        os: skill.os,
+        targets: manifest::Targets {
+            agents,
+            profiles: skill.targets.profiles,
+            os: skill.targets.os,
+        },
     })
 }
 
@@ -390,7 +386,7 @@ impl LockedPlugin {
     /// neither the remote's newest commit nor any lookup in the repository.
     pub fn matches(&self, plugin: &Plugin) -> bool {
         self.same_source(plugin)
-            && plugin.agents.iter().all(|harness| {
+            && plugin.targets.agents.iter().all(|harness| {
                 match (plugin.subdir.get(*harness), self.subdirs.get(harness.id())) {
                     (Some(wanted), Some(locked)) => wanted == locked,
                     (None, locked) => locked.is_some(),
@@ -401,9 +397,9 @@ impl LockedPlugin {
 
     /// Whether the commit still follows the manifest's source and ref.
     fn same_source(&self, plugin: &Plugin) -> bool {
-        self.source == plugin.source
+        self.source == plugin.repo.source
             && crate::git::pin_matches(
-                plugin.git_ref.as_deref(),
+                plugin.repo.git_ref.as_deref(),
                 self.git_ref.as_deref(),
                 &self.commit,
             )
@@ -415,8 +411,8 @@ impl LockedPlugin {
 /// returning each agent's folder.
 pub fn check(paths: &Paths, plugin: &Plugin) -> Result<BTreeMap<String, String>> {
     let git = Git::new(paths.repos());
-    let commit = git.resolve(&plugin.url, plugin.git_ref.as_deref())?;
-    let repo = git.ensure_commit(&plugin.url, &commit)?;
+    let commit = git.resolve(&plugin.repo.url, plugin.repo.git_ref.as_deref())?;
+    let repo = git.ensure_commit(&plugin.repo.url, &commit)?;
     locate(&git, &repo, &commit, plugin)
 }
 
@@ -430,14 +426,14 @@ fn locate(
     let files = git.files(repo, commit)?;
     let set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
     let mut dirs = BTreeMap::new();
-    for harness in &plugin.agents {
+    for harness in &plugin.targets.agents {
         let dir = match plugin.subdir.get(*harness) {
             Some(dir) => dir.to_owned(),
             None => from_marketplace(git, repo, commit, &set, *harness, &plugin.plugin)?
                 .with_context(|| {
                     format!(
                         "no marketplace in {} lists plugin `{}` for {}: set `subdir` to its folder",
-                        plugin.source,
+                        plugin.repo.source,
                         plugin.plugin,
                         harness.id()
                     )
@@ -447,7 +443,7 @@ fn locate(
             let at = if dir.is_empty() { "." } else { &dir };
             bail!(
                 "{} has no plugin {} reads in `{at}`: it needs {}",
-                plugin.source,
+                plugin.repo.source,
                 harness.id(),
                 harness.manifests().join(" or ")
             );
@@ -596,13 +592,13 @@ pub fn resolve(
             let commit = match (planned.and_then(|p| p.get(&plugin.name)), previous) {
                 (Some(entry), _) => entry.commit.clone(),
                 (None, Some(entry)) if !refresh => entry.commit.clone(),
-                _ => git.resolve(&plugin.url, plugin.git_ref.as_deref())?,
+                _ => git.resolve(&plugin.repo.url, plugin.repo.git_ref.as_deref())?,
             };
-            let repo = git.ensure_commit(&plugin.url, &commit)?;
+            let repo = git.ensure_commit(&plugin.repo.url, &commit)?;
             let subdirs = locate(git, &repo, &commit, plugin)?;
             let entry = LockedPlugin {
-                source: plugin.source.clone(),
-                git_ref: plugin.git_ref.clone(),
+                source: plugin.repo.source.clone(),
+                git_ref: plugin.repo.git_ref.clone(),
                 plugin: plugin.plugin.clone(),
                 commit,
                 subdirs,
@@ -624,7 +620,9 @@ pub fn resolve(
                         }
                     };
                     // The old commit may be gone from a fresh cache; skip the diff then.
-                    if git.ensure_commit(&plugin.url, &previous.commit).is_ok()
+                    if git
+                        .ensure_commit(&plugin.repo.url, &previous.commit)
+                        .is_ok()
                         && let Ok(text) = git.diff(
                             &repo,
                             &tree(&previous.commit, old_dir),
@@ -645,7 +643,7 @@ pub fn resolve(
                 match previous {
                     None => events.push(Event::Added(
                         plugin.name.clone(),
-                        format!("plugin {} @ {short}", plugin.source),
+                        format!("plugin {} @ {short}", plugin.repo.source),
                     )),
                     Some(old) if old.commit != entry.commit => events.push(Event::Moved(
                         plugin.name.clone(),
@@ -674,11 +672,11 @@ fn ensure_unpacked(
     commit: &str,
     dir: &str,
 ) -> Result<()> {
-    let dest = store_dir(paths, &plugin.url, commit, dir);
+    let dest = store_dir(paths, &plugin.repo.url, commit, dir);
     if dest.is_dir() {
         return Ok(());
     }
-    let repo = git.ensure_commit(&plugin.url, commit)?;
+    let repo = git.ensure_commit(&plugin.repo.url, commit)?;
     crate::sync::unpack_tree(git, &repo, commit, dir, &dest, |_| Ok(()))
 }
 
@@ -893,7 +891,7 @@ fn desired(
     let mut desired = BTreeMap::new();
     for plugin in plugins
         .iter()
-        .filter(|p| p.enabled(active) && p.agents.contains(&harness))
+        .filter(|p| p.enabled(active) && p.targets.agents.contains(&harness))
     {
         let Some(entry) = locked.get(&plugin.name) else {
             continue;
@@ -904,7 +902,7 @@ fn desired(
         if skip(&plugin.name) {
             continue;
         }
-        let target = store_dir(paths, &plugin.url, &entry.commit, dir);
+        let target = store_dir(paths, &plugin.repo.url, &entry.commit, dir);
         let own = own_name(harness, &target).unwrap_or_else(|| entry.plugin.clone());
         desired.insert(plugin.name.clone(), (own, target));
     }
@@ -1487,24 +1485,24 @@ pub fn report(
 ) -> Result<Report> {
     let enabled = plugin.enabled(active);
     let mut exclusions = Vec::new();
-    if !manifest::matches_os(&plugin.os) {
+    if !manifest::matches_os(&plugin.targets.os) {
         exclusions.push(format!(
             "OS {} is outside [{}]",
             std::env::consts::OS,
-            plugin.os.join(", ")
+            plugin.targets.os.join(", ")
         ));
     }
-    if !active.includes(&plugin.profiles) {
+    if !active.includes(&plugin.targets.profiles) {
         exclusions.push(format!(
             "active profiles do not match [{}]",
-            plugin.profiles.join(", ")
+            plugin.targets.profiles.join(", ")
         ));
     }
     let locked = lock.plugins.get(&plugin.name).cloned();
     let lock_matches = locked.as_ref().is_some_and(|e| e.matches(plugin));
     let mut agents = Vec::new();
     for harness in Harness::ALL {
-        let selected = plugin.agents.contains(&harness);
+        let selected = plugin.targets.agents.contains(&harness);
         let record = state.get(harness.id(), &plugin.name);
         if !selected && record.is_none() {
             continue;
@@ -1513,9 +1511,14 @@ pub fn report(
             .as_ref()
             .filter(|_| lock_matches)
             .and_then(|e| e.subdirs.get(harness.id()).cloned());
-        let content_path = locked_subdir
-            .as_ref()
-            .map(|dir| store_dir(paths, &plugin.url, &locked.as_ref().unwrap().commit, dir));
+        let content_path = locked_subdir.as_ref().map(|dir| {
+            store_dir(
+                paths,
+                &plugin.repo.url,
+                &locked.as_ref().unwrap().commit,
+                dir,
+            )
+        });
         let content_available = content_path
             .as_deref()
             .is_some_and(|dir| readable(harness, dir));
@@ -1567,15 +1570,15 @@ pub fn report(
         name: plugin.name.clone(),
         origin: "plugin",
         manifest: paths.manifest(),
-        source: plugin.source.clone(),
-        git_ref: plugin.git_ref.clone(),
+        source: plugin.repo.source.clone(),
+        git_ref: plugin.repo.git_ref.clone(),
         plugin: plugin.plugin.clone(),
         locked,
         lock_matches,
-        profiles: plugin.profiles.clone(),
+        profiles: plugin.targets.profiles.clone(),
         active_profiles: active.names.clone(),
         profile_source: active.from.to_string(),
-        os: plugin.os.clone(),
+        os: plugin.targets.os.clone(),
         enabled,
         exclusions,
         agents,

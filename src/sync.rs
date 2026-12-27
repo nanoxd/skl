@@ -356,7 +356,7 @@ fn run_inner(
             }
             match manifest.skills.iter().find(|s| &s.name == name) {
                 None => bail!("`{name}` isn't in the manifest"),
-                Some(skill) if !manifest::matches_os(&skill.os) => {
+                Some(skill) if !manifest::matches_os(&skill.targets.os) => {
                     bail!("`{name}` is not enabled on {}", std::env::consts::OS)
                 }
                 Some(skill) if !enabled(skill) => {
@@ -399,7 +399,7 @@ fn run_inner(
         dedup(
             stale
                 .iter()
-                .map(|(_, o)| (o.url.clone(), o.git_ref.clone())),
+                .map(|(_, o)| (o.repo.url.clone(), o.repo.git_ref.clone())),
         )
     };
     let resolved: BTreeMap<_, _> = refs
@@ -419,12 +419,15 @@ fn run_inner(
             if let Some(plan) = planned {
                 Ok(plan.skills[&skill.name].commit.clone())
             } else {
-                resolved[&(origin.url.clone(), origin.git_ref.clone())].clone()
+                resolved[&(origin.repo.url.clone(), origin.repo.git_ref.clone())].clone()
             }
         } else {
             Ok(old_lock.skills[&skill.name].commit.clone())
         };
-        commits.insert(skill.name.clone(), commit.map(|c| (origin.url.clone(), c)));
+        commits.insert(
+            skill.name.clone(),
+            commit.map(|c| (origin.repo.url.clone(), c)),
+        );
     }
     // Only each skill's own directory is unpacked, at store/<repo>/<commit>/<name>.
     let skill_dir = |url: &str, commit: &str, subdir: &str| {
@@ -487,7 +490,7 @@ fn run_inner(
                         } else {
                             ('~', format!("{} @ {}", entry.source, short(&entry.commit)))
                         };
-                        match describe_change(git, old, &entry, &origin.url, opts.patch) {
+                        match describe_change(git, old, &entry, &origin.repo.url, opts.patch) {
                             Ok(text) if text.trim().is_empty() => {
                                 out.event(mark, name, format!("{head} (its files didn't change)"))
                             }
@@ -533,7 +536,7 @@ fn run_inner(
             .filter_map(|(s, o)| {
                 lock.skills
                     .get(&s.name)
-                    .map(|l| (o.url.clone(), l.commit.clone(), l.subdir.clone()))
+                    .map(|l| (o.repo.url.clone(), l.commit.clone(), l.subdir.clone()))
             })
             .filter(|(url, commit, subdir)| !skill_dir(url, commit, subdir).exists()),
     );
@@ -552,7 +555,7 @@ fn run_inner(
         for ((url, commit, subdir), result) in unpack.iter().zip(results) {
             if let Err(err) = result {
                 for (skill, origin) in &git_skills {
-                    if origin.url == *url
+                    if origin.repo.url == *url
                         && lock
                             .skills
                             .get(&skill.name)
@@ -706,7 +709,7 @@ fn run_inner(
             continue;
         }
         if failed.contains(&skill.name) {
-            for agent in &skill.agents {
+            for agent in &skill.targets.agents {
                 let link = agent.dir.join(&skill.name);
                 if let Some(target) = recorded.get(&link) {
                     desired.insert(link, target.clone());
@@ -729,7 +732,7 @@ fn run_inner(
             }
             Origin::Git(origin) => {
                 let entry = &lock.skills[&skill.name];
-                skill_dir(&origin.url, &entry.commit, &entry.subdir)
+                skill_dir(&origin.repo.url, &entry.commit, &entry.subdir)
             }
             Origin::Local(dir) | Origin::OptionalLocal(dir) => {
                 let embedded_content = embedded
@@ -749,7 +752,7 @@ fn run_inner(
                         &skill.name,
                         &format!("{} has no SKILL.md", paths.tilde(dir)),
                     );
-                    for agent in &skill.agents {
+                    for agent in &skill.targets.agents {
                         let link = agent.dir.join(&skill.name);
                         if let Some(target) = recorded.get(&link) {
                             desired.insert(link, target.clone());
@@ -760,7 +763,7 @@ fn run_inner(
                 dir.clone()
             }
         };
-        for agent in &skill.agents {
+        for agent in &skill.targets.agents {
             let link = agent.dir.join(&skill.name);
             if link != target {
                 desired.insert(link, target.clone());
@@ -865,20 +868,20 @@ fn locate(
             .map_err(|e| format!("{e:#}"))?
             .is_empty()
         {
-            return Err(format!("{} has no SKILL.md in `{dir}`", origin.source));
+            return Err(format!("{} has no SKILL.md in `{dir}`", origin.repo.source));
         }
         dir.clone()
     } else {
         match crate::git::matching(candidates, name).as_slice() {
             [one] => one.subdir.clone(),
             [] if candidates.is_empty() => {
-                return Err(format!("{} has no SKILL.md{under}", origin.source));
+                return Err(format!("{} has no SKILL.md{under}", origin.repo.source));
             }
             [] => {
                 let names: Vec<_> = candidates.iter().map(|c| c.name.as_str()).collect();
                 return Err(format!(
                     "{} has no skill named `{name}`{under}; it has {}",
-                    origin.source,
+                    origin.repo.source,
                     names.join(", ")
                 ));
             }
@@ -886,7 +889,7 @@ fn locate(
                 let dirs: Vec<_> = matches.iter().map(|c| c.subdir.as_str()).collect();
                 return Err(format!(
                     "several skills in {} match `{name}` ({}): set `subdir` to the skill's directory, or set `subdir` on its declared source to one of {}",
-                    origin.source,
+                    origin.repo.source,
                     dirs.join(", "),
                     git::parents(&dirs).join(", ")
                 ));
@@ -894,8 +897,8 @@ fn locate(
         }
     };
     Ok(LockedSkill {
-        source: origin.source.clone(),
-        git_ref: origin.git_ref.clone(),
+        source: origin.repo.source.clone(),
+        git_ref: origin.repo.git_ref.clone(),
         commit,
         subdir,
     })

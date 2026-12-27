@@ -191,24 +191,24 @@ pub(crate) fn collect_loaded(
     };
     let mut destinations = BTreeSet::new();
     if let Some(skill) = manifest.skills.iter().find(|s| s.name == name) {
-        report.profiles = skill.profiles.clone();
-        report.os = skill.os.clone();
+        report.profiles = skill.targets.profiles.clone();
+        report.os = skill.targets.os.clone();
         report.enabled = skill.enabled(active);
-        if !manifest::matches_os(&skill.os) {
+        if !manifest::matches_os(&skill.targets.os) {
             report.exclusions.push(format!(
                 "OS {} is outside [{}]",
                 std::env::consts::OS,
-                skill.os.join(", ")
+                skill.targets.os.join(", ")
             ));
         }
-        if !active.includes(&skill.profiles) {
+        if !active.includes(&skill.targets.profiles) {
             report.exclusions.push(format!(
                 "active profiles do not match [{}]",
-                skill.profiles.join(", ")
+                skill.targets.profiles.join(", ")
             ));
         }
-        report.agents = skill.agents.iter().map(|a| a.id.clone()).collect();
-        destinations.extend(skill.agents.iter().map(|a| a.dir.join(name)));
+        report.agents = skill.targets.agents.iter().map(|a| a.id.clone()).collect();
+        destinations.extend(skill.targets.agents.iter().map(|a| a.dir.join(name)));
         if !explicit {
             report.origin = "app".into();
             report.command = export::member(lock, name).cloned();
@@ -242,8 +242,8 @@ pub(crate) fn collect_loaded(
                 }
                 Origin::Git(origin) => {
                     report.origin = "git".into();
-                    report.source = Some(origin.source.clone());
-                    report.git_ref = origin.git_ref.clone();
+                    report.source = Some(origin.repo.source.clone());
+                    report.git_ref = origin.repo.git_ref.clone();
                     report.subdir = origin.subdir.clone();
                     report.scope = origin.scope.clone();
                     report.locked = lock.skills.get(name).cloned();
@@ -267,7 +267,7 @@ pub(crate) fn collect_loaded(
     for agent in manifest
         .agents
         .iter()
-        .chain(manifest.skills.iter().flat_map(|s| &s.agents))
+        .chain(manifest.skills.iter().flat_map(|s| &s.targets.agents))
     {
         let path = agent.dir.join(name);
         match fs::symlink_metadata(&path) {
