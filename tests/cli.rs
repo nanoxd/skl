@@ -1125,6 +1125,14 @@ fn xcode_profiles_skip_export_and_preserve_lock() {
     assert!(!env.remotes.join("called").exists());
     assert!(!env.codex("alpha").exists());
     assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+
+    // A retained pin must be usable without another export.
+    fs::remove_dir_all(env.remotes.join("export")).unwrap();
+    let restored = env.xcode(&["--profile", "mac", "sync", "--locked"]);
+    assert!(restored.status.success(), "{restored:?}");
+    assert!(!env.remotes.join("called").exists());
+    assert!(body(&env.codex("alpha")).contains("v1"));
+    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
 }
 
 #[test]
