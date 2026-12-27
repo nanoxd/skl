@@ -4989,6 +4989,16 @@ fn verify_reports_missing_offline_baselines_and_rejects_root_symlinks() {
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["data"]["skills"][0]["status"], "unavailable");
     assert_eq!(report["diagnostics"][0]["code"], "baseline-unavailable");
+    let issue = &report["diagnostics"][0];
+    assert_eq!(issue["severity"], "error");
+    assert_eq!(issue["skill"], "notes");
+    assert_eq!(issue["path"], target.to_str().unwrap());
+    assert!(
+        issue["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("Verification never repairs files")
+    );
     assert_eq!(verification_snapshot(&e.home), before);
 }
 

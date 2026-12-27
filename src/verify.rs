@@ -11,6 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    doctor::Diagnostic,
     export,
     git::{self, Git},
     lock::Lock,
@@ -39,16 +40,6 @@ struct Change {
     kind: &'static str,
 }
 
-#[derive(Serialize)]
-struct Diagnostic {
-    code: &'static str,
-    severity: &'static str,
-    skill: Option<String>,
-    path: Option<PathBuf>,
-    message: String,
-    remedy: &'static str,
-}
-
 pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) -> Result<bool> {
     let mut manifest = manifest::load(paths)?;
     let lock = Lock::load(&paths.lock())?;
@@ -68,7 +59,6 @@ pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) 
         for alias in repositories::pending(paths, &manifest, &lock.repositories, active)? {
             diagnostics.push(Diagnostic {
                 code: "baseline-unavailable",
-                severity: "error",
                 skill: None,
                 path: Some(std::path::absolute(paths.lock())?),
                 message: format!("source `{alias}` has missing or stale wildcard coverage"),
@@ -199,9 +189,13 @@ pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) 
             }
         }
         if matches!(observation.status, "drift" | "unavailable") {
-            diagnostics.push(Diagnostic { code: if observation.status == "drift" { "content-drift" } else { "baseline-unavailable" }, severity: "error", skill: Some(skill.name.clone()),
+            diagnostics.push(Diagnostic {
+                code: if observation.status == "drift" { "content-drift" } else { "baseline-unavailable" },
+                skill: Some(skill.name.clone()),
                 path: observation.path.clone(),
-                message: observation.message.clone(), remedy: "Inspect the reported content; restore the cache from a trusted copy or move the affected skill directory aside and run skl sync. Verification never repairs files." });
+                message: observation.message.clone(),
+                remedy: "Inspect the reported content; restore the cache from a trusted copy or move the affected skill directory aside and run skl sync. Verification never repairs files.",
+            });
         }
         observations.push(observation);
     }
@@ -219,7 +213,6 @@ pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) 
                     } else {
                         "baseline-unavailable"
                     },
-                    severity: "error",
                     skill: Some(plugin.name.clone()),
                     path: observation.path.clone(),
                     message: observation.message.clone(),
@@ -233,14 +226,13 @@ pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) 
     let healthy = diagnostics.is_empty();
     if json_output {
         let observations = serde_json::to_value(observations)?;
-        let diagnostics = serde_json::to_value(diagnostics)?;
         crate::json::emit(
             "verify",
             if healthy { "ok" } else { "unhealthy" },
             json!({
                 "skills": observations, "active_profiles": active.names, "profile_source": active.from.to_string(),
             }),
-            json!(diagnostics),
+            crate::json::diagnostics(&diagnostics)?,
         )?;
     } else {
         for observation in observations {

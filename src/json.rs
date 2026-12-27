@@ -6,7 +6,15 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{doctor, export, info, lock::Lock, manifest, paths::Paths, profile::Active, sync};
+use crate::{
+    doctor::{self, Diagnostic},
+    export, info,
+    lock::Lock,
+    manifest,
+    paths::Paths,
+    profile::Active,
+    sync,
+};
 
 pub(crate) fn emit(command: &str, status: &str, data: Value, diagnostics: Value) -> Result<()> {
     let text = serde_json::to_string(&json!({
@@ -27,17 +35,20 @@ pub fn error(command: &str, error: &anyhow::Error) {
         let _ = emit(command, "error", Value::Null, issues);
         return;
     }
-    // Strings and JSON values cannot fail serialization.
-    let _ = emit(
-        command,
-        "error",
-        Value::Null,
-        json!([{
-            "code": "runtime-error", "severity": "error", "skill": null, "path": null,
-            "message": format!("{error:#}"),
-            "remedy": if command == "search" { "Check the query, search endpoint and network connection, then retry." } else { "Correct the reported configuration or filesystem error and retry." },
-        }]),
-    );
+    let issue = Diagnostic {
+        code: "runtime-error",
+        skill: None,
+        path: None,
+        message: format!("{error:#}"),
+        remedy: if command == "search" {
+            "Check the query, search endpoint and network connection, then retry."
+        } else {
+            "Correct the reported configuration or filesystem error and retry."
+        },
+    };
+    if let Ok(issues) = diagnostics(&[issue]) {
+        let _ = emit(command, "error", Value::Null, issues);
+    }
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -91,14 +102,21 @@ pub fn info(paths: &Paths, active: &Active, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn diagnostics(issues: &[doctor::Diagnostic]) -> Result<Value> {
+pub(crate) fn diagnostics(issues: &[Diagnostic]) -> Result<Value> {
     issues
         .iter()
-        .map(|d| {
+        .map(|issue| {
+            let Diagnostic {
+                code,
+                skill,
+                path,
+                message,
+                remedy,
+            } = issue;
             Ok(json!({
-                "code": d.code, "severity": "error", "skill": d.skill,
-                "path": d.path.as_deref().map(path_value).transpose()?,
-                "message": d.message, "remedy": d.remedy,
+                "code": code, "severity": "error", "skill": skill,
+                "path": path.as_deref().map(path_value).transpose()?,
+                "message": message, "remedy": remedy,
             }))
         })
         .collect::<Result<Vec<_>>>()
@@ -127,14 +145,15 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
     crate::repositories::append(paths, &mut manifest, &lock.repositories)?;
     let explicit: BTreeSet<_> = manifest.skills.iter().map(|s| s.name.clone()).collect();
     export::append(paths, &mut manifest, &lock.commands, &Default::default())?;
-    let mut diagnostics = vec![];
+    let mut issues = vec![];
     for alias in crate::repositories::pending(paths, &manifest, &lock.repositories, active)? {
-        diagnostics.push(json!({
-            "code": "source-not-locked", "severity": "error", "skill": null,
-            "path": path_value(&paths.lock())?,
-            "message": format!("source `{alias}` wildcard coverage is missing or stale"),
-            "remedy": "Run skl sync to discover the source's skills.",
-        }));
+        issues.push(Diagnostic {
+            code: "source-not-locked",
+            skill: None,
+            path: Some(paths.lock()),
+            message: format!("source `{alias}` wildcard coverage is missing or stale"),
+            remedy: "Run skl sync to discover the source's skills.",
+        });
     }
     let mut skills = vec![];
     let mut sorted: Vec<_> = manifest.skills.iter().collect();
@@ -145,12 +164,13 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
             for agent in &skill.targets.agents {
                 let link = agent.dir.join(&skill.name);
                 if !(link.is_symlink() && link.join("SKILL.md").is_file()) {
-                    diagnostics.push(json!({
-                        "code": "not-linked", "severity": "error", "skill": skill.name,
-                        "path": path_value(&link)?,
-                        "message": format!("skill is not linked for {}", agent.id),
-                        "remedy": "Run skl sync to fix missing links.",
-                    }));
+                    issues.push(Diagnostic {
+                        code: "not-linked",
+                        skill: Some(skill.name.clone()),
+                        path: Some(link),
+                        message: format!("skill is not linked for {}", agent.id),
+                        remedy: "Run skl sync to fix missing links.",
+                    });
                 }
             }
         }
@@ -226,16 +246,17 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
                 ),
                 _ => continue,
             };
-            diagnostics.push(json!({
-                "code": code, "severity": "error", "skill": plugin.name,
-                "path": agent.install_path.as_deref().map(path_value).transpose()?,
-                "message": message,
-                "remedy": "Run skl sync to install plugins.",
-            }));
+            issues.push(Diagnostic {
+                code,
+                skill: Some(plugin.name.clone()),
+                path: agent.install_path.clone(),
+                message,
+                remedy: "Run skl sync to install plugins.",
+            });
         }
         plugins.push(plugin_value(report)?);
     }
-    let healthy = diagnostics.is_empty();
+    let healthy = issues.is_empty();
     emit(
         "list",
         if healthy { "ok" } else { "unhealthy" },
@@ -243,7 +264,7 @@ pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
             "skills": skills, "plugins": plugins, "unmanaged": unmanaged,
             "active_profiles": active.names, "profile_source": active.from.to_string(),
         }),
-        json!(diagnostics),
+        diagnostics(&issues)?,
     )?;
     Ok(healthy)
 }
