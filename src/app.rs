@@ -99,34 +99,49 @@ fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
     Ok(false)
 }
 
-fn tree_limit(root: &Path, live: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum Scan {
+    Live,
+    Final,
+}
+
+impl Scan {
+    // An exporter may remove scratch files between enumeration and inspection.
+    fn inspect<T>(self, result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match result {
+            Err(err) if matches!(self, Self::Live) && err.kind() == ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+}
+
+fn tree_limit(root: &Path, scan: Scan) -> Result<()> {
     fn visit(
         dir: &Path,
         size: &mut u64,
         count: &mut usize,
         depth: usize,
-        live: bool,
+        scan: Scan,
     ) -> Result<()> {
         if depth > 64 {
             bail!("command export is too deeply nested");
         }
-        // A running exporter can remove scratch files between enumeration and
-        // inspection. Only the live scan tolerates that race; final checks don't.
-        let entries = match fs::read_dir(dir) {
-            Err(err) if live && err.kind() == ErrorKind::NotFound => return Ok(()),
-            result => {
-                result.with_context(|| format!("reading command export {}", dir.display()))?
-            }
+        let Some(entries) = scan
+            .inspect(fs::read_dir(dir))
+            .with_context(|| format!("reading command export {}", dir.display()))?
+        else {
+            return Ok(());
         };
         for entry in entries {
-            let path = match entry {
-                Err(err) if live && err.kind() == ErrorKind::NotFound => continue,
-                result => result?.path(),
+            let Some(entry) = scan.inspect(entry)? else {
+                continue;
             };
-            let meta = match fs::symlink_metadata(&path) {
-                Err(err) if live && err.kind() == ErrorKind::NotFound => continue,
-                result => result
-                    .with_context(|| format!("inspecting command export {}", path.display()))?,
+            let path = entry.path();
+            let Some(meta) = scan
+                .inspect(fs::symlink_metadata(&path))
+                .with_context(|| format!("inspecting command export {}", path.display()))?
+            else {
+                continue;
             };
             *count += 1;
             *size += meta.len();
@@ -134,14 +149,14 @@ fn tree_limit(root: &Path, live: bool) -> Result<()> {
                 bail!("command export exceeds 32 MiB or 4096 entries");
             }
             if meta.is_dir() {
-                visit(&path, size, count, depth + 1, live)?;
+                visit(&path, size, count, depth + 1, scan)?;
             } else if !meta.is_file() {
                 bail!("command export contains a symlink or special file");
             }
         }
         Ok(())
     }
-    visit(root, &mut 0, &mut 0, 0, live)?;
+    visit(root, &mut 0, &mut 0, 0, scan)?;
     Ok(())
 }
 
@@ -194,7 +209,7 @@ fn run(
         }
         let out_done = drain(&mut stdout, &mut output)?;
         let err_done = drain(&mut stderr, &mut errors)?;
-        tree_limit(cwd, true)?;
+        tree_limit(cwd, Scan::Live)?;
         if let Some(status) = process.0.try_wait()? {
             if !status.success() {
                 // Read any final stderr without waiting on inherited pipes.
@@ -207,7 +222,7 @@ fn run(
                 .context("command failed");
             }
             if out_done && err_done {
-                tree_limit(cwd, false)?;
+                tree_limit(cwd, Scan::Final)?;
                 return Ok(output);
             }
         }
@@ -244,7 +259,7 @@ pub fn export(origin: &CommandOrigin, cwd: &Path, dest: &Path, environment: &[&s
         origin.timeout,
         environment,
     )?;
-    tree_limit(cwd, false)
+    tree_limit(cwd, Scan::Final)
 }
 
 /// The trimmed output of the optional version probe, recorded as provenance.
@@ -292,7 +307,7 @@ pub fn import(origin: &CommandOrigin) -> Result<Option<(CommandSkill, Snapshot)>
     {
         bail!("command must produce a directory with a regular-file SKILL.md");
     }
-    tree_limit(&dest, false)?;
+    tree_limit(&dest, Scan::Final)?;
     let skill = dest.join("SKILL.md");
     let text = fs::read_to_string(&skill)?;
     if text.trim().is_empty() || text.contains('\0') {
@@ -313,4 +328,33 @@ pub fn import(origin: &CommandOrigin) -> Result<Option<(CommandSkill, Snapshot)>
         },
         snapshot,
     )))
+}
+
+#[test]
+fn only_live_scans_tolerate_disappearing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+    fs::remove_dir(&scratch).unwrap();
+
+    // Reproduce both metadata lookup and descent after enumeration.
+    let metadata = || fs::symlink_metadata(entry.path());
+    assert!(Scan::Live.inspect(metadata()).unwrap().is_none());
+    assert_eq!(
+        Scan::Final.inspect(metadata()).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    tree_limit(&scratch, Scan::Live).unwrap();
+    let error = tree_limit(&scratch, Scan::Final).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::NotFound
+    );
+
+    let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+    assert_eq!(
+        Scan::Live.inspect::<()>(Err(denied)).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
 }
