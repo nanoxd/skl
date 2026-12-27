@@ -1423,6 +1423,39 @@ fn release_tag_must_match_the_package_version() {
     }
 }
 
+#[cfg(feature = "maintainer-tools")]
+#[test]
+fn release_preparation_checks_the_cli_version_before_writing() {
+    let dir = TempDir::new().unwrap();
+    let changelog = dir.path().join("CHANGELOG.md");
+    let notes = dir.path().join("release-notes.md");
+    let original = "## [Unreleased]\n\n- A fix.\n";
+    fs::write(&changelog, original).unwrap();
+    let prepare = |tag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_prepare_release"))
+            .current_dir(dir.path())
+            .args([tag, "2026-10-18"])
+            .output()
+            .unwrap()
+    };
+
+    let version = env!("CARGO_PKG_VERSION");
+    let wrong = prepare(&format!("v{version}-mismatch"));
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("doesn't match version"));
+    assert_eq!(fs::read_to_string(&changelog).unwrap(), original);
+    assert!(!notes.exists());
+
+    let tag = format!("v{version}");
+    let result = prepare(&tag);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_to_string(notes).unwrap(), "- A fix.\n");
+    assert_eq!(
+        Env::new().ok(&["--version"]).trim(),
+        format!("skl {version}")
+    );
+}
+
 #[test]
 fn release_rerun_uses_published_archives_for_the_formula() {
     let tmp = TempDir::new().unwrap();
