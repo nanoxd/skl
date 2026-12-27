@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 /// as everything else on the machine.
 pub struct Git {
     repos: PathBuf,
-    fetch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    fetch_locks: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
 }
 
 /// A directory in a repo that holds a SKILL.md.
@@ -147,59 +147,68 @@ impl Git {
         Ok(())
     }
 
+    fn fetch_lock(&self, repo: &Path) -> Arc<Mutex<()>> {
+        self.fetch_locks
+            .lock()
+            .unwrap()
+            .entry(repo.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    // Aliases and different commits can share a bare cache. Use the same
+    // path to select the lock and to initialize or fetch into the cache.
+    fn with_cache<T>(&self, url: &str, update: impl FnOnce(PathBuf) -> T) -> T {
+        let repo = self.repo_dir(url);
+        let lock = self.fetch_lock(&repo);
+        let _guard = lock.lock().unwrap();
+        update(repo)
+    }
+
     /// Makes sure the commit is in the local cache, fetching only that commit when the
     /// remote allows it.
     pub fn ensure_commit(&self, url: &str, commit: &str) -> Result<PathBuf> {
-        // Different commits of one repository share a bare cache. Serialize its
-        // initialization and fetches, while unrelated repositories stay parallel.
-        let guard = self
-            .fetch_locks
-            .lock()
-            .unwrap()
-            .entry(cache_key(url))
-            .or_default()
-            .clone();
-        let _guard = guard.lock().unwrap();
-        let repo = self.repo_dir(url);
-        if !repo.join("HEAD").exists() {
-            fs::create_dir_all(&self.repos)?;
-            run(git().args(["init", "--bare", "-q"]).arg(&repo))?;
-        }
-        if has_commit(&repo, commit) {
-            return Ok(repo);
-        }
-        let shallow = run(git().arg("-C").arg(&repo).args([
-            "fetch",
-            "-q",
-            "--no-tags",
-            "--depth",
-            "1",
-            url,
-            commit,
-        ]));
-        if shallow.is_err() || !has_commit(&repo, commit) {
-            let mut full = git();
-            full.arg("-C").arg(&repo).args(["fetch", "-q", "--no-tags"]);
-            if run(git()
-                .arg("-C")
-                .arg(&repo)
-                .args(["rev-parse", "--is-shallow-repository"]))?
-            .trim()
-                == "true"
-            {
-                full.arg("--unshallow");
+        self.with_cache(url, |repo| {
+            if !repo.join("HEAD").exists() {
+                fs::create_dir_all(&self.repos)?;
+                run(git().args(["init", "--bare", "-q"]).arg(&repo))?;
             }
-            full.args([
+            if has_commit(&repo, commit) {
+                return Ok(repo);
+            }
+            let shallow = run(git().arg("-C").arg(&repo).args([
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--depth",
+                "1",
                 url,
-                "+refs/heads/*:refs/heads/*",
-                "+refs/tags/*:refs/tags/*",
-            ]);
-            run(&mut full).with_context(|| format!("fetching {url}"))?;
-        }
-        if !has_commit(&repo, commit) {
-            bail!("{url} has no commit {commit}");
-        }
-        Ok(repo)
+                commit,
+            ]));
+            if shallow.is_err() || !has_commit(&repo, commit) {
+                let mut full = git();
+                full.arg("-C").arg(&repo).args(["fetch", "-q", "--no-tags"]);
+                if run(git()
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["rev-parse", "--is-shallow-repository"]))?
+                .trim()
+                    == "true"
+                {
+                    full.arg("--unshallow");
+                }
+                full.args([
+                    url,
+                    "+refs/heads/*:refs/heads/*",
+                    "+refs/tags/*:refs/tags/*",
+                ]);
+                run(&mut full).with_context(|| format!("fetching {url}"))?;
+            }
+            if !has_commit(&repo, commit) {
+                bail!("{url} has no commit {commit}");
+            }
+            Ok(repo)
+        })
     }
 
     pub fn candidates(&self, repo: &Path, commit: &str) -> Result<Vec<Candidate>> {
@@ -599,4 +608,20 @@ pub fn local_candidates(root: &Path) -> Result<Vec<Candidate>> {
     visit(root, root, &mut found)?;
     prefer_visible_skills(&mut found);
     Ok(found)
+}
+
+#[test]
+fn fetch_serializes_aliases_of_one_cache_only() {
+    use std::sync::TryLockError;
+
+    let git = Git::new(PathBuf::from("repos"));
+    let alias = git.repo_dir("git@example.org:team/tools.git");
+    let same = git.fetch_lock(&alias);
+    let other = git.fetch_lock(&git.repo_dir("https://example.org/team/other"));
+    git.with_cache("https://example.org/team/tools", |repo| {
+        assert_eq!(repo, alias);
+        assert!(matches!(same.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(other.try_lock().is_ok());
+    });
+    assert!(same.try_lock().is_ok());
 }
