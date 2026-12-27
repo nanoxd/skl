@@ -17,6 +17,13 @@ use crate::paths::Paths;
 use crate::profile::Active;
 use crate::repositories::Coverage;
 
+/// A fetch is shared across skills and refs resolving to the same commit.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct CommitKey {
+    url: String,
+    commit: String,
+}
+
 #[derive(Default)]
 pub struct Options {
     pub dry_run: bool,
@@ -91,7 +98,7 @@ pub fn run(paths: &Paths, active: &Active, opts: &Options) -> Result<bool> {
         active,
         &options,
         &git,
-        saved.as_ref().map(|p| (&p.target, &p.app_snapshots)),
+        saved.as_ref(),
         opts.plan.is_some(),
         &mut snapshots,
     )?;
@@ -118,12 +125,12 @@ fn run_inner(
     active: &Active,
     opts: &Options,
     git: &Git,
-    planned: Option<(&Lock, &BTreeMap<String, crate::export::Snapshot>)>,
+    saved: Option<&crate::plan::Plan>,
     planning: bool,
-    snapshots: &mut BTreeMap<String, crate::export::Snapshot>,
+    snapshots: &mut crate::plan::Snapshots,
 ) -> Result<(bool, Lock)> {
-    let embedded = planned.map(|(_, snapshots)| snapshots);
-    let planned = planned.map(|(lock, _)| lock);
+    let embedded = saved.map(|p| &p.app_snapshots);
+    let planned = saved.map(|p| &p.target);
     let mut manifest = manifest::load(paths)?;
     let old_lock = Lock::load(&paths.lock())?;
     let mut out = Report::new(opts.dry_run);
@@ -413,7 +420,7 @@ fn run_inner(
         }))
         .collect();
 
-    let mut commits: BTreeMap<String, Result<(String, String), String>> = BTreeMap::new();
+    let mut commits: BTreeMap<String, Result<CommitKey, String>> = BTreeMap::new();
     for (skill, origin) in &git_skills {
         let commit = if stale.iter().any(|(s, _)| s.name == skill.name) {
             if let Some(plan) = planned {
@@ -426,7 +433,10 @@ fn run_inner(
         };
         commits.insert(
             skill.name.clone(),
-            commit.map(|c| (origin.repo.url.clone(), c)),
+            commit.map(|commit| CommitKey {
+                url: origin.repo.url.clone(),
+                commit,
+            }),
         );
     }
     // Only each skill's own directory is unpacked, at store/<repo>/<commit>/<name>.
@@ -435,16 +445,16 @@ fn run_inner(
         dir.join(store_name(subdir))
     };
     // A skill already in the store needs no network unless it must be located again.
-    let fetches: Vec<(String, String)> = dedup(git_skills.iter().filter_map(|(skill, _)| {
-        let (url, commit) = commits[&skill.name].as_ref().ok()?;
+    let fetches: Vec<CommitKey> = dedup(git_skills.iter().filter_map(|(skill, _)| {
+        let key = commits[&skill.name].as_ref().ok()?;
         let needed = stale.iter().any(|(s, _)| s.name == skill.name)
-            || !skill_dir(url, commit, &old_lock.skills[&skill.name].subdir).exists();
-        needed.then(|| (url.clone(), commit.clone()))
+            || !skill_dir(&key.url, &key.commit, &old_lock.skills[&skill.name].subdir).exists();
+        needed.then(|| key.clone())
     }));
     let fetched: BTreeMap<_, _> = fetches
         .iter()
         .cloned()
-        .zip(par_map(&fetches, |(url, commit)| {
+        .zip(par_map(&fetches, |CommitKey { url, commit }| {
             git.ensure_commit(url, commit).map_err(|e| format!("{e:#}"))
         }))
         .collect();
@@ -529,20 +539,27 @@ fn run_inner(
             }
         }
     }
-    let unpack: Vec<(String, String, String)> = dedup(
+    let unpack: Vec<(CommitKey, String)> = dedup(
         git_skills
             .iter()
             .filter(|(s, _)| !failed.contains(&s.name))
             .filter_map(|(s, o)| {
-                lock.skills
-                    .get(&s.name)
-                    .map(|l| (o.repo.url.clone(), l.commit.clone(), l.subdir.clone()))
+                lock.skills.get(&s.name).map(|l| {
+                    (
+                        CommitKey {
+                            url: o.repo.url.clone(),
+                            commit: l.commit.clone(),
+                        },
+                        l.subdir.clone(),
+                    )
+                })
             })
-            .filter(|(url, commit, subdir)| !skill_dir(url, commit, subdir).exists()),
+            .filter(|(key, subdir)| !skill_dir(&key.url, &key.commit, subdir).exists()),
     );
     if !opts.dry_run {
-        let results = par_map(&unpack, |(url, commit, subdir)| {
-            let repo = match fetched.get(&(url.clone(), commit.clone())) {
+        let results = par_map(&unpack, |(key, subdir)| {
+            let CommitKey { url, commit } = key;
+            let repo = match fetched.get(key) {
                 Some(Ok(repo)) => repo.clone(),
                 Some(Err(err)) => return Err(err.clone()),
                 None => git
@@ -552,7 +569,7 @@ fn run_inner(
             unpack_skill(git, &repo, commit, subdir, &skill_dir(url, commit, subdir))
                 .map_err(|e| format!("{e:#}"))
         });
-        for ((url, commit, subdir), result) in unpack.iter().zip(results) {
+        for ((CommitKey { url, commit }, subdir), result) in unpack.iter().zip(results) {
             if let Err(err) = result {
                 for (skill, origin) in &git_skills {
                     if origin.repo.url == *url
@@ -836,17 +853,16 @@ pub(crate) fn describe_change(
 fn locate(
     git: &Git,
     origin: &GitOrigin,
-    commit: &Result<(String, String), String>,
-    fetched: &BTreeMap<(String, String), Result<PathBuf, String>>,
-    cache: &mut BTreeMap<(String, String), Vec<git::Candidate>>,
+    commit: &Result<CommitKey, String>,
+    fetched: &BTreeMap<CommitKey, Result<PathBuf, String>>,
+    cache: &mut BTreeMap<CommitKey, Vec<git::Candidate>>,
     name: &str,
 ) -> Result<LockedSkill, String> {
-    let (url, commit) = commit.clone()?;
-    let key = (url.clone(), commit.clone());
+    let key = commit.clone()?;
     let repo = fetched[&key].clone()?;
     if !cache.contains_key(&key) {
         let found = git
-            .candidates(&repo, &commit)
+            .candidates(&repo, &key.commit)
             .map_err(|e| format!("{e:#}"))?;
         cache.insert(key.clone(), found);
     }
@@ -864,7 +880,7 @@ fn locate(
 
     let subdir = if let Some(dir) = &origin.subdir {
         if git
-            .candidates_in(&repo, &commit, Some(dir))
+            .candidates_in(&repo, &key.commit, Some(dir))
             .map_err(|e| format!("{e:#}"))?
             .is_empty()
         {
@@ -899,7 +915,7 @@ fn locate(
     Ok(LockedSkill {
         source: origin.repo.source.clone(),
         git_ref: origin.repo.git_ref.clone(),
-        commit,
+        commit: key.commit,
         subdir,
     })
 }

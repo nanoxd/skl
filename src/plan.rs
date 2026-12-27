@@ -16,6 +16,9 @@ use crate::{
     profile::Active,
 };
 
+/// Reviewed app content keyed by skill name.
+pub type Snapshots = BTreeMap<String, crate::export::Snapshot>;
+
 /// Plans carrying plugins. Plans without them stay version 3.
 const PLAN: u32 = 4;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -135,7 +138,7 @@ pub struct Plan {
     changes: BTreeMap<String, String>,
     /// Reviewed content of app source members, which can't be fetched again.
     #[serde(default)]
-    pub app_snapshots: BTreeMap<String, crate::export::Snapshot>,
+    pub app_snapshots: Snapshots,
     checksum: String,
 }
 
@@ -147,7 +150,7 @@ impl Plan {
             names: &'a [String],
             target: &'a Lock,
             changes: &'a BTreeMap<String, String>,
-            app_snapshots: &'a BTreeMap<String, crate::export::Snapshot>,
+            app_snapshots: &'a Snapshots,
         }
         // A new plan field needs an explicit checksum decision. Version is
         // checked separately and the checksum cannot cover itself.
@@ -385,7 +388,7 @@ impl Plan {
         active: &Active,
         context: Context,
         names: Vec<String>,
-        artifact: (Lock, BTreeMap<String, crate::export::Snapshot>),
+        artifact: (Lock, Snapshots),
         git: &Git,
     ) -> Result<()> {
         let (target, app_snapshots) = artifact;
