@@ -16,6 +16,81 @@ use crate::{
     sync,
 };
 
+/// Selection fields in both skill and plugin inspection reports.
+#[derive(Serialize)]
+pub struct Selection {
+    profiles: Vec<String>,
+    active_profiles: Vec<String>,
+    profile_source: String,
+    os: Vec<String>,
+    pub enabled: bool,
+    exclusions: Vec<String>,
+}
+
+impl Selection {
+    pub fn new<A>(active: &Active, targets: Option<&manifest::Targets<A>>) -> Self {
+        let (profiles, os) = targets
+            .map(|t| (t.profiles.clone(), t.os.clone()))
+            .unwrap_or_default();
+        let mut exclusions = Vec::new();
+        if !manifest::matches_os(&os) {
+            exclusions.push(format!(
+                "OS {} is outside [{}]",
+                std::env::consts::OS,
+                os.join(", ")
+            ));
+        }
+        if !active.includes(&profiles) {
+            exclusions.push(format!(
+                "active profiles do not match [{}]",
+                profiles.join(", ")
+            ));
+        }
+
+        Self {
+            profiles,
+            active_profiles: active.names.clone(),
+            profile_source: active.from.to_string(),
+            os,
+            enabled: targets.is_some_and(|t| t.enabled(active)),
+            exclusions,
+        }
+    }
+
+    pub fn print(&self, unmanaged: bool) {
+        println!(
+            "Profiles: {}\nActive profiles: {} ({})\nOS: {} (current: {})",
+            if self.profiles.is_empty() {
+                "all".into()
+            } else {
+                self.profiles.join(", ")
+            },
+            if self.active_profiles.is_empty() {
+                "none".into()
+            } else {
+                self.active_profiles.join(", ")
+            },
+            self.profile_source,
+            if self.os.is_empty() {
+                "all".into()
+            } else {
+                self.os.join(", ")
+            },
+            std::env::consts::OS
+        );
+        println!(
+            "Selection: {}",
+            if unmanaged {
+                "not in manifest".into()
+            } else if self.enabled {
+                "included".into()
+            } else {
+                format!("excluded: {}", self.exclusions.join("; "))
+            }
+        );
+    }
+}
+
 #[derive(Serialize)]
 pub struct Report {
     pub name: String,
@@ -33,12 +108,8 @@ pub struct Report {
     pub command: Option<crate::lock::CommandSkill>,
     pub content_path: Option<PathBuf>,
     pub content_available: bool,
-    pub profiles: Vec<String>,
-    pub active_profiles: Vec<String>,
-    pub profile_source: String,
-    pub os: Vec<String>,
-    pub enabled: bool,
-    pub exclusions: Vec<String>,
+    #[serde(flatten)]
+    pub selection: Selection,
     pub agents: Vec<String>,
     pub links: Vec<Link>,
 }
@@ -167,6 +238,7 @@ pub(crate) fn collect_loaded(
     records: &BTreeMap<PathBuf, PathBuf>,
     explicit: bool,
 ) -> Result<Report> {
+    let skill = manifest.skills.iter().find(|s| s.name == name);
     let mut report = Report {
         name: name.into(),
         manifest: paths.manifest(),
@@ -180,33 +252,12 @@ pub(crate) fn collect_loaded(
         command: None,
         content_path: None,
         content_available: false,
-        profiles: vec![],
-        active_profiles: active.names.clone(),
-        profile_source: active.from.to_string(),
-        os: vec![],
-        enabled: false,
-        exclusions: vec![],
+        selection: Selection::new(active, skill.map(|s| &s.targets)),
         agents: vec![],
         links: vec![],
     };
     let mut destinations = BTreeSet::new();
-    if let Some(skill) = manifest.skills.iter().find(|s| s.name == name) {
-        report.profiles = skill.targets.profiles.clone();
-        report.os = skill.targets.os.clone();
-        report.enabled = skill.enabled(active);
-        if !manifest::matches_os(&skill.targets.os) {
-            report.exclusions.push(format!(
-                "OS {} is outside [{}]",
-                std::env::consts::OS,
-                skill.targets.os.join(", ")
-            ));
-        }
-        if !active.includes(&skill.targets.profiles) {
-            report.exclusions.push(format!(
-                "active profiles do not match [{}]",
-                skill.targets.profiles.join(", ")
-            ));
-        }
+    if let Some(skill) = skill {
         report.agents = skill.targets.agents.iter().map(|a| a.id.clone()).collect();
         destinations.extend(skill.targets.agents.iter().map(|a| a.dir.join(name)));
         if !explicit {
@@ -369,37 +420,8 @@ impl Report {
                 }
             );
         }
-        println!(
-            "Agents: {}\nProfiles: {}\nActive profiles: {} ({})\nOS: {} (current: {})",
-            self.agents.join(", "),
-            if self.profiles.is_empty() {
-                "all".into()
-            } else {
-                self.profiles.join(", ")
-            },
-            if self.active_profiles.is_empty() {
-                "none".into()
-            } else {
-                self.active_profiles.join(", ")
-            },
-            self.profile_source,
-            if self.os.is_empty() {
-                "all".into()
-            } else {
-                self.os.join(", ")
-            },
-            std::env::consts::OS
-        );
-        println!(
-            "Selection: {}",
-            if self.origin == "unmanaged" {
-                "not in manifest".into()
-            } else if self.enabled {
-                "included".into()
-            } else {
-                format!("excluded: {}", self.exclusions.join("; "))
-            }
-        );
+        println!("Agents: {}", self.agents.join(", "));
+        self.selection.print(self.origin == "unmanaged");
         for link in &self.links {
             println!("Link: {} — {}", paths.tilde(&link.path), link.status);
             if let Some(target) = &link.target {

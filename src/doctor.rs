@@ -295,7 +295,7 @@ fn plugins(
     }
     for plugin in &manifest.plugins {
         let report = crate::plugins::report(paths, active, plugin, lock, &state)?;
-        if report.enabled && !report.lock_matches {
+        if report.selection.enabled && !report.lock_matches {
             issue(
                 out,
                 "not-locked",

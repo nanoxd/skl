@@ -1393,12 +1393,8 @@ pub struct Report {
     pub plugin: String,
     pub locked: Option<LockedPlugin>,
     pub lock_matches: bool,
-    pub profiles: Vec<String>,
-    pub active_profiles: Vec<String>,
-    pub profile_source: String,
-    pub os: Vec<String>,
-    pub enabled: bool,
-    pub exclusions: Vec<String>,
+    #[serde(flatten)]
+    pub selection: crate::info::Selection,
     pub agents: Vec<AgentReport>,
 }
 
@@ -1483,21 +1479,7 @@ pub fn report(
     lock: &crate::lock::Lock,
     state: &State,
 ) -> Result<Report> {
-    let enabled = plugin.enabled(active);
-    let mut exclusions = Vec::new();
-    if !manifest::matches_os(&plugin.targets.os) {
-        exclusions.push(format!(
-            "OS {} is outside [{}]",
-            std::env::consts::OS,
-            plugin.targets.os.join(", ")
-        ));
-    }
-    if !active.includes(&plugin.targets.profiles) {
-        exclusions.push(format!(
-            "active profiles do not match [{}]",
-            plugin.targets.profiles.join(", ")
-        ));
-    }
+    let selection = crate::info::Selection::new(active, Some(&plugin.targets));
     let locked = lock.plugins.get(&plugin.name).cloned();
     let lock_matches = locked.as_ref().is_some_and(|e| e.matches(plugin));
     let mut agents = Vec::new();
@@ -1524,7 +1506,7 @@ pub fn report(
             .is_some_and(|dir| readable(harness, dir));
         let available = harness.available(paths)?;
         let install_path = record.map(|r| install_path(paths, harness, r));
-        let status = if !selected || !enabled {
+        let status = if !selected || !selection.enabled {
             if record.is_some() {
                 InstallStatus::Stale
             } else {
@@ -1575,12 +1557,7 @@ pub fn report(
         plugin: plugin.plugin.clone(),
         locked,
         lock_matches,
-        profiles: plugin.targets.profiles.clone(),
-        active_profiles: active.names.clone(),
-        profile_source: active.from.to_string(),
-        os: plugin.targets.os.clone(),
-        enabled,
-        exclusions,
+        selection,
         agents,
     })
 }
@@ -1609,31 +1586,7 @@ impl Report {
             ),
             None => println!("Lock: not locked"),
         }
-        println!(
-            "Profiles: {}\nActive profiles: {} ({})\nOS: {} (current: {})\nSelection: {}",
-            if self.profiles.is_empty() {
-                "all".into()
-            } else {
-                self.profiles.join(", ")
-            },
-            if self.active_profiles.is_empty() {
-                "none".into()
-            } else {
-                self.active_profiles.join(", ")
-            },
-            self.profile_source,
-            if self.os.is_empty() {
-                "all".into()
-            } else {
-                self.os.join(", ")
-            },
-            std::env::consts::OS,
-            if self.enabled {
-                "included".into()
-            } else {
-                format!("excluded: {}", self.exclusions.join("; "))
-            }
-        );
+        self.selection.print(false);
         for agent in &self.agents {
             let status = match agent.status {
                 InstallStatus::Unavailable => Harness::named(&agent.agent)

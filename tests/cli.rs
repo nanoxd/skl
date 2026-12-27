@@ -2254,6 +2254,34 @@ fn json_output(out: &Output) -> serde_json::Value {
 }
 
 #[test]
+fn skill_and_plugin_selection_stays_flat_in_json() {
+    let env = Env::new();
+    let current = std::env::consts::OS;
+    let other = if current == "linux" { "macos" } else { "linux" };
+    env.write_manifest(&format!(
+        "agents = ['codex']\n[skills.notes]\npath = '~/notes'\nprofiles = ['work']\nos = ['{other}']\n[plugins.tools]\nsource = 'example/tools'\nprofiles = ['work']\nos = ['{other}']\n"
+    ));
+    let out = env.skl(&["--profile", "home", "list", "--json"]);
+    assert!(out.status.success());
+    let value = json_output(&out);
+    for kind in ["skills", "plugins"] {
+        let report = &value["data"][kind][0];
+        assert_eq!(report["profiles"], serde_json::json!(["work"]));
+        assert_eq!(report["active_profiles"], serde_json::json!(["home"]));
+        assert_eq!(report["profile_source"], "--profile");
+        assert_eq!(report["os"], serde_json::json!([other]));
+        assert_eq!(report["enabled"], false);
+        assert_eq!(
+            report["exclusions"],
+            serde_json::json!([
+                format!("OS {current} is outside [{other}]"),
+                "active profiles do not match [work]"
+            ])
+        );
+    }
+}
+
+#[test]
 fn json_inspection_reports_missing_and_excluded_skills_without_writes() {
     let env = Env::new();
     env.write_manifest("agents = ['codex']\n[skills]\nz = { path = '~/z', profiles = ['work'] }\na = { path = '~/a' }\n");
