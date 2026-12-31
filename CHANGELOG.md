@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
 ### Fixed
 
 - `sync --dry-run`, `update --dry-run`, `update --plan` and
