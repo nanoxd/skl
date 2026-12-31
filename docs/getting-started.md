@@ -31,7 +31,7 @@ brew 'nanoxd/skl/skl', trusted: true
 Or build from source with Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.0
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.1
 ```
 
 Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM64, glibc) are attached to each
@@ -68,7 +68,7 @@ the publisher. Put `~/.local/bin` on your PATH.
   trap 'rm -rf "$stage"' EXIT
   cd "$stage"
   archive="skl-$arch-unknown-linux-gnu.tar.gz"
-  url="https://github.com/nanoxd/skl/releases/download/v0.5.0/$archive"
+  url="https://github.com/nanoxd/skl/releases/download/v0.5.1/$archive"
   curl -fLsS "$url" -o "$archive"
   curl -fLsS "$url.sha256" -o "$archive.sha256"
   read -r expected filename extra < "$archive.sha256"
@@ -89,7 +89,7 @@ Restore malformed pins from a known-good revision before syncing.
 
 Upgrade all machines sharing the files before adding [plugins](plugins.md).
 Plugin pins and saved plans containing plugins use version 4. Older releases
-cannot read them. To downgrade, first use `skl remove NAME` with 0.5.0 for each
+cannot read them. To downgrade, first use `skl remove NAME` with 0.5.x for each
 managed plugin on every machine where it was installed. Restore the previous
 manifest and lock together before running the older binary.
 

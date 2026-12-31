@@ -24,7 +24,7 @@ brew install nanoxd/skl/skl
 Or build from source with Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.0
+cargo install --locked --git https://github.com/nanoxd/skl --tag v0.5.1
 ```
 
 Or download a [prebuilt binary](https://github.com/nanoxd/skl/releases) for macOS
