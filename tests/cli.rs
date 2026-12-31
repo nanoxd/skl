@@ -7401,3 +7401,263 @@ fn offline_and_locked_checks_detect_app_collisions_before_cache_checks() {
         );
     }
 }
+
+impl Env {
+    /// Every cached store commit and repository, as `tilde` paths. A store folder
+    /// left without commits counts too, since a sync deletes it.
+    fn cached(&self) -> std::collections::BTreeSet<String> {
+        let data = self.home.join(".local/share/skl");
+        let dirs = |dir: PathBuf| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+        let mut found = dirs(data.join("repos"));
+        for key in dirs(data.join("store")) {
+            let commits = dirs(key.clone());
+            found.extend(if commits.is_empty() {
+                vec![key]
+            } else {
+                commits
+            });
+        }
+        found
+            .iter()
+            .map(|p| format!("~/{}", p.strip_prefix(&self.home).unwrap().display()))
+            .collect()
+    }
+}
+
+/// Runs a preview, then the real command, and requires the preview to have listed
+/// exactly the cached folders that disappeared. Returns what was deleted.
+fn preview_matches(env: &Env, preview: &[&str], real: &[&str]) -> Vec<String> {
+    let run = |args: &[&str]| {
+        let tools = env.harness_bin(&["claude", "codex"], &std::env::var_os("PATH").unwrap());
+        let out = env.skl_with_env(args, &[("PATH", tools.as_os_str())]);
+        assert!(out.status.success(), "skl {args:?} failed");
+        out.stdout_text()
+    };
+    let listed = |out: &str, lead: &str| -> Vec<String> {
+        out.lines()
+            .filter_map(|l| l.trim_start().strip_prefix(lead))
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = env.cached();
+    let preview = run(preview);
+    assert_eq!(env.cached(), before, "a preview must not delete anything");
+    let out = run(real);
+    let gone: Vec<String> = before.difference(&env.cached()).cloned().collect();
+    assert_eq!(listed(&preview, "would delete cached "), gone);
+    assert_eq!(listed(&out, "deleted cached "), gone);
+    gone
+}
+
+#[test]
+fn locked_dry_run_lists_superseded_exports_and_retired_repositories() {
+    let e = Env::new();
+    let retired = e.repo("retired", &[("", "retired")]);
+    let kept = e.repo("kept", &[("", "kept")]);
+    let xcode = "[xcode]\nos = ['macos', 'linux']\nskills = ['alpha']\n";
+    e.write_manifest(&format!(
+        "[skills]\nretired = '{retired}'\nkept = '{kept}'\n{xcode}"
+    ));
+    e.export_xcode(&[("alpha", "v1")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+
+    // Take the manifest and lock of a machine that retired a skill, with an older
+    // export and an emptied folder still cached here.
+    let store = e.home.join(".local/share/skl/store");
+    write_skill(&store.join("commands/older/alpha"), "alpha", "v0");
+    fs::create_dir(store.join("emptied")).unwrap();
+    e.write_manifest(&format!("[skills]\nkept = '{kept}'\n{xcode}"));
+    let mut lock = lock_toml(&e);
+    lock["skills"].as_table_mut().unwrap().remove("retired");
+    fs::write(e.config("skills.lock"), toml::to_string(&lock).unwrap()).unwrap();
+
+    let gone = preview_matches(
+        &e,
+        &["sync", "--locked", "--dry-run"],
+        &["sync", "--locked"],
+    );
+    assert_eq!(gone.len(), 4, "{gone:?}");
+    assert!(gone.contains(&"~/.local/share/skl/store/commands/older".to_owned()));
+    assert!(gone.contains(&"~/.local/share/skl/store/emptied".to_owned()));
+    assert!(gone.iter().any(|p| p.contains("skl/repos/")), "{gone:?}");
+    assert!(body(&e.codex("alpha")).contains("v1"));
+    assert!(e.codex("kept").exists());
+    assert!(e.ok(&["sync", "--locked"]).starts_with("Up to date"));
+}
+
+#[test]
+fn update_dry_run_lists_the_commits_it_would_delete() {
+    let e = Env::new();
+    let notes = e.repo("notes", &[("", "notes")]);
+    let plugins = plugins_repo(&e);
+    e.write_manifest(&format!(
+        "[skills]\nnotes = '{notes}'\n[plugins.pstack]\nsource = '{plugins}'\n"
+    ));
+    e.harness_ok(&["sync"]);
+    let old = [
+        git(&e.remote("notes"), &["rev-parse", "HEAD"]),
+        git(&e.remote("plugins"), &["rev-parse", "HEAD"]),
+    ];
+    write_skill(&e.remote("notes"), "notes", "v2");
+    commit(&e.remote("notes"), "v2");
+    change_plugin(&e, "agent v2");
+
+    let gone = preview_matches(&e, &["update", "--dry-run"], &["update"]);
+    assert_eq!(gone.len(), 2, "{gone:?}");
+    for commit in &old {
+        assert!(gone.iter().any(|p| p.ends_with(commit)), "{gone:?}");
+    }
+
+    // Removing the plugin retires its commit and its repository cache.
+    e.write_manifest(&format!("[skills]\nnotes = '{notes}'\n"));
+    let gone = preview_matches(&e, &["sync", "--dry-run"], &["sync"]);
+    assert_eq!(gone.len(), 2, "{gone:?}");
+}
+
+#[test]
+fn dry_run_keeps_plugin_commits_of_an_agent_that_is_missing() {
+    let e = Env::new();
+    let url = plugins_repo(&e);
+    e.write_manifest(&format!("[plugins.pstack]\nsource = '{url}'\n"));
+    e.harness_ok(&["sync"]);
+    change_plugin(&e, "agent v2");
+
+    // Without Codex its install stays on the old commit, which must stay cached.
+    let before = e.cached();
+    let out = e
+        .with_harnesses(&["claude"], &["update", "--dry-run"])
+        .stdout_text();
+    assert!(out.contains("`codex` isn't installed"), "{out}");
+    assert!(!out.contains("would update pstack@skl in codex"), "{out}");
+    assert!(!out.contains("would delete cached"), "{out}");
+    assert!(e.with_harnesses(&["claude"], &["update"]).status.success());
+    assert!(before.is_subset(&e.cached()));
+}
+
+#[test]
+fn saved_plans_list_the_cached_content_applying_them_deletes() {
+    let e = Env::new();
+    let notes = e.repo("notes", &[("", "notes")]);
+    e.write_manifest(&format!(
+        "[skills]\nnotes = '{notes}'\n[xcode]\nos = ['macos', 'linux']\nskills = ['alpha', 'same']\n"
+    ));
+    e.export_xcode(&[("alpha", "v1"), ("same", "same")], "Xcode 27");
+    assert!(e.xcode(&["sync"]).status.success());
+    // Keep `same` where version 2 locks cached it. Applying a plan moves it.
+    let store = e.home.join(".local/share/skl/store");
+    let digest = lock_toml(&e)["sources"]["xcode"]["snapshots"]["same"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::create_dir(store.join("xcode")).unwrap();
+    fs::rename(
+        store.join("commands").join(&digest),
+        store.join("xcode").join(&digest),
+    )
+    .unwrap();
+    assert!(e.xcode(&["sync", "--locked", "--force"]).status.success());
+    write_skill(&e.remote("notes"), "notes", "v2");
+    commit(&e.remote("notes"), "v2");
+    e.export_xcode(&[("alpha", "v2"), ("same", "same")], "Xcode 28");
+
+    let planned = e.xcode(&["update", "--plan", "review.toml"]);
+    assert!(planned.status.success());
+    let gone = preview_matches(
+        &e,
+        &["update", "--apply-plan", "review.toml", "--dry-run"],
+        &["update", "--apply-plan", "review.toml"],
+    );
+    assert_eq!(gone.len(), 3, "{gone:?}");
+    assert!(gone.contains(&format!("~/.local/share/skl/store/xcode/{digest}")));
+    for path in &gone {
+        assert!(
+            planned
+                .stdout_text()
+                .contains(&format!("would delete cached {path}")),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn dry_run_says_an_export_may_replace_cached_snapshots() {
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "v1")], "Xcode 27");
+    // Nothing is cached yet, so there is nothing to lose.
+    let first = e.xcode(&["sync", "--dry-run"]).stdout_text();
+    assert!(!first.contains("would be deleted too"), "{first}");
+    assert!(e.xcode(&["sync"]).status.success());
+    for command in ["sync", "update"] {
+        let out = e.xcode(&[command, "--dry-run"]).stdout_text();
+        assert!(
+            out.contains("cached snapshots it replaces would be deleted too"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn unanswered_xcode_export_explains_itself_and_keeps_the_install() {
+    for failure in ["silent", "unreachable"] {
+        let e = Env::new();
+        e.write_manifest(
+            "[sources.xcode]\napp = 'xcode'\ntimeout = 2\nos = ['macos', 'linux']\nskills = '*'\n",
+        );
+        e.export_xcode(&[("alpha", "working")], "Xcode 27");
+        assert!(e.xcode(&["sync"]).status.success());
+        let lock = fs::read(e.config("skills.lock")).unwrap();
+        let cached = e.cached();
+        fs::write(e.remotes.join(failure), "").unwrap();
+        for args in [&["sync"][..], &["update", "--plan", "review.toml"]] {
+            let out = e.xcode(args);
+            assert!(!out.status.success());
+            let err = out.stderr_text();
+            assert!(
+                err.contains("Xcode did not answer the skills export"),
+                "{err}"
+            );
+            assert!(
+                err.contains("Open the Xcode that `xcode-select -p`"),
+                "{err}"
+            );
+            // The underlying failure stays visible.
+            let cause = match failure {
+                "silent" => "command timed out after 2s",
+                _ => "connectionTimedOut",
+            };
+            assert!(err.contains(cause), "{err}");
+        }
+        assert!(!e.home.join("review.toml").exists());
+        assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+        assert_eq!(e.cached(), cached);
+        assert!(body(&e.codex("alpha")).contains("working"));
+        assert!(e.xcode(&["sync", "--locked"]).status.success());
+    }
+    // Other export failures keep their own advice.
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "v1")], "Xcode 27");
+    fs::write(e.remotes.join("fail"), "").unwrap();
+    let err = e.xcode(&["sync"]).stderr_text();
+    assert!(err.contains("Xcode setup incomplete"), "{err}");
+    assert!(!err.contains("did not answer"), "{err}");
+}
+
+#[test]
+fn command_timeouts_include_what_the_command_printed() {
+    let e = Env::new();
+    e.app_setup("timeout = 1", false);
+    fs::write(e.remotes.join("mode"), "timeout-stderr").unwrap();
+    let err = e.app(&["sync"]).stderr_text();
+    assert!(
+        err.contains("command timed out after 1s: waiting for the app"),
+        "{err}"
+    );
+}

@@ -65,7 +65,15 @@ SSH keys and credential helpers you already have.
 Only each skill's own directory is unpacked into the store, and agent directories
 link to it. `<dir>` is the skill's directory in the repo with `/` written as `%2F`,
 or `@root` for a skill at the top of the repo. Store commits and repo caches that
-nothing uses any more are deleted after each sync.
+nothing uses any more are deleted after each sync, including `sync --locked`.
+
+`--dry-run` and `update --plan` list each folder that would go as `would delete
+cached <path>`, and the real run prints the same paths as it deletes them. The
+preview assumes every step succeeds: a skill or plugin that then fails to install
+keeps its old content. Git content can be fetched again from its pin. App exports
+cannot, so copy any you want to keep before syncing. A dry run doesn't run
+exports, so it can only note that a new export may replace cached snapshots. For
+Xcode, `update --plan` runs the export and lists them.
 
 ## Environment
 

@@ -243,6 +243,27 @@ pub fn append(
     Ok(())
 }
 
+/// Apple's exporter asks a running Xcode for the skills, launching one if needed. It
+/// retries silently for over a minute when that Xcode never connects back.
+const XCODE_UNREACHABLE: &str = "Xcode did not answer the skills export, so nothing was imported; skills already cached from Xcode, their links and lock entries are kept. \
+`xcrun agent skills export` gets the skills from a running Xcode in your login session, and a longer `timeout` does not help while that Xcode cannot connect. \
+Open the Xcode that `xcode-select -p` or DEVELOPER_DIR selects from the desktop, finish any setup or permission prompts, check that Settings > Intelligence > Model Context Protocol is on, and rerun this command";
+
+/// Whether the export failed because Apple's tool could not reach an Xcode.
+fn xcode_unreachable(err: &anyhow::Error) -> bool {
+    err.is::<crate::app::TimedOut>()
+        || err.chain().any(|cause| {
+            let text = cause.to_string();
+            [
+                "Could not connect to Xcode",
+                "No running Xcode found",
+                "did not connect back to mcpbridge",
+            ]
+            .iter()
+            .any(|message| text.contains(message))
+        })
+}
+
 pub struct Export {
     _stage: tempfile::TempDir,
     version: String,
@@ -265,7 +286,14 @@ impl Export {
         let root = stage.path().join("output");
         let export = crate::app::export(&app.producer, stage.path(), &root, environment);
         if app.preset == Some(Preset::Xcode) {
-            export.context("Xcode export failed. Check DEVELOPER_DIR and open the selected Xcode to finish license and first-launch setup")?;
+            export.map_err(|err| {
+                let help = if xcode_unreachable(&err) {
+                    XCODE_UNREACHABLE
+                } else {
+                    "Xcode export failed. Check DEVELOPER_DIR and open the selected Xcode to finish license and first-launch setup"
+                };
+                err.context(help)
+            })?;
         } else {
             export?;
         }

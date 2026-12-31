@@ -36,6 +36,10 @@ fn main() {
             return;
         }
         "stderr" => { std::io::stderr().write_all(&vec![b'x'; 9 * 1024 * 1024]).unwrap(); return; }
+        "timeout-stderr" => {
+            eprintln!("waiting for the app");
+            std::thread::sleep(Duration::from_secs(10));
+        }
         "timeout" => std::thread::sleep(Duration::from_secs(10)),
         "large" => { std::io::stdout().write_all(&vec![b'x'; 9 * 1024 * 1024]).unwrap(); return; }
         "empty" => return,

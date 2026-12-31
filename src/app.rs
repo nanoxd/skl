@@ -60,6 +60,25 @@ pub fn executable(name: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// A command stopped at its deadline, with whatever it had printed to stderr.
+#[derive(Debug)]
+pub struct TimedOut {
+    seconds: u64,
+    stderr: String,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "command timed out after {}s", self.seconds)?;
+        if !self.stderr.is_empty() {
+            write!(f, ": {}", self.stderr)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 struct Process(std::process::Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -205,7 +224,12 @@ fn run(
     let start = Instant::now();
     loop {
         if start.elapsed() >= Duration::from_secs(timeout) {
-            bail!("command timed out after {timeout}s");
+            drain(&mut stderr, &mut errors)?;
+            return Err(TimedOut {
+                seconds: timeout,
+                stderr: String::from_utf8_lossy(&errors).trim().to_owned(),
+            }
+            .into());
         }
         let out_done = drain(&mut stdout, &mut output)?;
         let err_done = drain(&mut stderr, &mut errors)?;

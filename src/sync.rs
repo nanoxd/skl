@@ -268,8 +268,13 @@ fn run_inner(
             keep_coverage(&mut repository_entries);
         } else if opts.dry_run && !planning {
             out.note(format!(
-                "{alias}: would run `{}` and select its skills",
-                app.producer.command.join(" ")
+                "{alias}: would run `{}` and select its skills{}",
+                app.producer.command.join(" "),
+                if members.is_empty() {
+                    ""
+                } else {
+                    "; cached snapshots it replaces would be deleted too"
+                }
             ));
             app_entries.extend(selected);
             keep_coverage(&mut repository_entries);
@@ -348,6 +353,21 @@ fn run_inner(
     }
     if !opts.locked {
         crate::export::append(paths, &mut manifest, &app_entries, &unavailable_apps)?;
+    }
+    // Applying a plan publishes its snapshots under `commands`, so its preview must
+    // not count on content still cached where version 2 locks kept it.
+    let published: BTreeSet<String> = snapshots
+        .keys()
+        .chain(embedded.into_iter().flat_map(|e| e.keys()))
+        .cloned()
+        .collect();
+    for skill in &mut manifest.skills {
+        if skill.group.is_some()
+            && published.contains(&skill.name)
+            && let Some(entry) = app_entries.get(&skill.name)
+        {
+            skill.origin = Origin::Local(crate::app::skill_dir(paths, &skill.name, entry));
+        }
     }
 
     // Excluded skills retain their lock entries across machines with different OSes
@@ -607,7 +627,12 @@ fn run_inner(
                 .with_context(|| format!("{name}: command snapshot is not cached or valid"))?;
         } else if opts.dry_run || !opts.run_commands {
             out.note(format!(
-                "{name}: command import requires an explicit sync or update without --dry-run"
+                "{name}: command import requires an explicit sync or update without --dry-run{}",
+                if opts.dry_run && old.is_some() {
+                    "; a changed export would delete the cached snapshot"
+                } else {
+                    ""
+                }
             ));
             failed.insert(name.clone());
         } else if opts
@@ -816,7 +841,16 @@ fn run_inner(
             lock.save(&paths.lock())?;
         }
         state.save(&paths.state())?;
-        collect_garbage(paths, &lock, &state)?;
+    }
+    for path in garbage(paths, &lock, &state, &installs.state, &published)? {
+        if opts.dry_run {
+            out.note(format!("would delete cached {}", paths.tilde(&path)));
+        } else {
+            delete_cached(paths, &path)
+                .with_context(|| format!("deleting cached {}", paths.tilde(&path)))?;
+            out.note(format!("deleted cached {}", paths.tilde(&path)));
+        }
+        out.deleted += 1;
     }
     Ok((out.finish(&manifest, active), lock))
 }
@@ -1143,10 +1177,18 @@ fn reconcile(
     Ok(state)
 }
 
-/// Drops store commits and repo caches that neither the lock nor any owned link uses.
+/// Lists the store commits and repo caches that neither the lock nor any owned link or
+/// plugin install uses. A sync deletes exactly these, and a dry run prints them.
 /// Sources come from the lock itself, so a skill kept on its old install after a
-/// failed change of source keeps its files.
-fn collect_garbage(paths: &Paths, lock: &Lock, state: &State) -> Result<()> {
+/// failed change of source keeps its files. `published` names app skills whose
+/// snapshots belong under `commands` even if a preview hasn't written them.
+fn garbage(
+    paths: &Paths,
+    lock: &Lock,
+    state: &State,
+    plugins: &crate::plugins::State,
+    published: &BTreeSet<String>,
+) -> Result<Vec<PathBuf>> {
     let store = paths.store();
     let mut live: BTreeSet<(String, String)> = lock
         .skills
@@ -1159,7 +1201,9 @@ fn collect_garbage(paths: &Paths, lock: &Lock, state: &State) -> Result<()> {
     for (name, entry) in &lock.commands {
         live.insert(("commands".into(), entry.snapshot.digest.clone()));
         // Content cached by a version 2 lock stays where it is until re-exported.
-        if crate::export::stored(paths, name, entry).starts_with(store.join("xcode")) {
+        if !published.contains(name)
+            && crate::export::stored(paths, name, entry).starts_with(store.join("xcode"))
+        {
             live.insert(("xcode".into(), entry.snapshot.digest.clone()));
         }
     }
@@ -1173,7 +1217,7 @@ fn collect_garbage(paths: &Paths, lock: &Lock, state: &State) -> Result<()> {
             }
         }
     }
-    live.extend(crate::plugins::live(paths, &lock.plugins)?);
+    live.extend(crate::plugins::live(paths, &lock.plugins, plugins)?);
     let mut keys: BTreeSet<String> = live.iter().map(|(key, _)| key.clone()).collect();
     // A complete empty wildcard still references its repository cache even
     // though it has no individual skills or store commits to keep alive.
@@ -1183,21 +1227,34 @@ fn collect_garbage(paths: &Paths, lock: &Lock, state: &State) -> Result<()> {
             .map(|url| git::cache_key(&url))
     }));
 
+    let mut unused = Vec::new();
     for repo in read_dirs(&store)? {
         let key = file_name(&repo);
-        for commit in read_dirs(&repo)? {
-            if !live.contains(&(key.clone(), file_name(&commit))) {
-                fs::remove_dir_all(&commit)?;
-            }
-        }
         if fs::read_dir(&repo)?.next().is_none() {
-            fs::remove_dir(&repo)?;
+            unused.push(repo);
+            continue;
         }
+        unused.extend(
+            read_dirs(&repo)?
+                .into_iter()
+                .filter(|commit| !live.contains(&(key.clone(), file_name(commit)))),
+        );
     }
-    for repo in read_dirs(&paths.repos())? {
-        if !keys.contains(file_name(&repo).trim_end_matches(".git")) {
-            fs::remove_dir_all(&repo)?;
-        }
+    unused.extend(
+        read_dirs(&paths.repos())?
+            .into_iter()
+            .filter(|repo| !keys.contains(file_name(repo).trim_end_matches(".git"))),
+    );
+    unused.sort();
+    Ok(unused)
+}
+
+/// Deletes one path `garbage` listed, and a store folder it leaves empty.
+fn delete_cached(paths: &Paths, path: &Path) -> Result<()> {
+    fs::remove_dir_all(path)?;
+    let parent = path.parent().expect("cached content has a parent");
+    if parent.parent() == Some(&paths.store()) && fs::read_dir(parent)?.next().is_none() {
+        fs::remove_dir(parent)?;
     }
     Ok(())
 }
@@ -1229,6 +1286,7 @@ struct Report {
     relinked: usize,
     unlinked: usize,
     plugins: usize,
+    deleted: usize,
     problems: usize,
 }
 
@@ -1243,6 +1301,7 @@ impl Report {
             relinked: 0,
             unlinked: 0,
             plugins: 0,
+            deleted: 0,
             problems: 0,
         }
     }
@@ -1293,6 +1352,7 @@ impl Report {
             (self.relinked, "links repointed"),
             (self.unlinked, "links removed"),
             (self.plugins, "plugin installs changed"),
+            (self.deleted, "cached folders deleted"),
         ] {
             if count > 0 {
                 parts.push(format!("{count} {label}"));
