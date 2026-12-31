@@ -56,7 +56,7 @@ These are tested in `tests/cli.rs` and must hold after any change.
 - Record links in `state.toml` before creating them, so an interrupted run still knows what it owns.
 - Never publish a store directory without a regular-file `SKILL.md`. Unpack to a temp directory and rename into place.
 - A skill that fails to resolve, fetch or unpack keeps its previous lock entry, store content and links. A missing ordinary local skill keeps its links. Missing command executables, unavailable apps (including a Mac without Xcode), and absent optional local directories remove only owned links; command lock entries and snapshots stay cached.
-- Garbage collection keeps every store commit and repo cache referenced by the lock or by an owned link.
+- Garbage collection keeps every store commit and repo cache referenced by the lock or by an owned link. Dry runs print the same list a real run deletes, from the same function.
 - `--locked` fails rather than changing the lock.
 - Plugin installs are recorded in `<data>/plugins/state.toml` before the harness CLI runs, and only recorded installs are updated or uninstalled. The same plugin from another marketplace is a conflict, never touched. A Cursor copy is replaced or removed only while it matches the digest skl recorded; an edited or foreign folder is a conflict. Dry runs run no harness CLI, and tests use the fake `claude`/`codex` in `tests/fixtures/harness.rs`, never real ones.
 - Manifest commands, including app source exports, run only during explicit sync/update, never in dry runs, locked syncs, read-only commands, or automatic sync after edits. Saved plans run only built-in app exports such as Xcode. Command failure preserves the previous install; imports reject symlinks and special files and obey time/output limits.

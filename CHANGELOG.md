@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `sync --dry-run`, `update --dry-run`, `update --plan` and
+  `update --apply-plan --dry-run` list each cached store folder and repository the
+  real run would delete, using the code that deletes them. Real runs list what they
+  deleted. Previews that cannot run an app's export say that it may replace cached
+  snapshots.
+- A dry run no longer announces plugin changes for an agent that isn't installed.
+
 ## [0.5.0] - 2026-12-14
 
 ### Upgrading from 0.4.x

@@ -763,6 +763,8 @@ pub struct Outcome {
     pub conflicts: Vec<String>,
     /// Installs, updates and uninstalls made in harnesses.
     pub changed: usize,
+    /// The recorded installs afterwards. A dry run predicts them.
+    pub state: State,
 }
 
 /// Installs, updates and uninstalls plugins in each harness to match the lock.
@@ -781,6 +783,7 @@ pub fn apply(
         errors: Vec::new(),
         conflicts: Vec::new(),
         changed: 0,
+        state: State::default(),
     };
     let mut state = State::load(paths)?;
     let mut reload = Vec::new();
@@ -806,6 +809,14 @@ pub fn apply(
                 );
             }
         }
+        if !harness.available(paths)? {
+            outcome.notes.push(format!(
+                "{}: {}, so its plugins are skipped",
+                harness.id(),
+                harness.absence()
+            ));
+            continue;
+        }
         if dry_run {
             for (name, (own, target)) in &desired {
                 match recorded.iter().find(|i| &i.name == name) {
@@ -821,6 +832,13 @@ pub fn apply(
                     )),
                     Some(_) => continue,
                 }
+                state.set(Installed {
+                    agent: harness.id().into(),
+                    name: name.clone(),
+                    id: harness.label(own),
+                    target: target.clone(),
+                    digest: None,
+                });
                 outcome.changed += 1;
             }
             for record in recorded.iter().filter(|r| !desired.contains_key(&r.name)) {
@@ -829,16 +847,9 @@ pub fn apply(
                     harness.label(&record.id),
                     harness.id()
                 ));
+                state.drop(harness.id(), &record.name);
                 outcome.changed += 1;
             }
-            continue;
-        }
-        if !harness.available(paths)? {
-            outcome.notes.push(format!(
-                "{}: {}, so its plugins are skipped",
-                harness.id(),
-                harness.absence()
-            ));
             continue;
         }
         let before = outcome.changed;
@@ -875,6 +886,7 @@ pub fn apply(
             .notes
             .push(format!("{steps} to load plugin changes"));
     }
+    outcome.state = state;
     Ok(outcome)
 }
 
@@ -1359,6 +1371,7 @@ fn run(program: &str, args: &[String]) -> Result<String> {
 pub fn live(
     paths: &Paths,
     locked: &BTreeMap<String, LockedPlugin>,
+    state: &State,
 ) -> Result<BTreeSet<(String, String)>> {
     let mut live = BTreeSet::new();
     for entry in locked.values() {
@@ -1366,7 +1379,7 @@ pub fn live(
         live.insert((crate::git::cache_key(&url), entry.commit.clone()));
     }
     let store = paths.store();
-    for record in State::load(paths)?.installed {
+    for record in &state.installed {
         if let Ok(rest) = record.target.strip_prefix(&store) {
             let mut parts = rest
                 .components()
