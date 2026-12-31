@@ -7,23 +7,23 @@ class Skl < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/nanoxd/skl/releases/download/v0.5.0/skl-aarch64-apple-darwin.tar.gz"
-      sha256 "b7bbcda69d1a5760634821828302840f0b43cdd711b30360fdea0eb0d255239b"
+      url "https://github.com/nanoxd/skl/releases/download/v0.5.1/skl-aarch64-apple-darwin.tar.gz"
+      sha256 "177f37420fc2442c919bb2e6ce9ca227d63a7585bd20e590b4d9c0c0b467f209"
     end
     on_intel do
-      url "https://github.com/nanoxd/skl/releases/download/v0.5.0/skl-x86_64-apple-darwin.tar.gz"
-      sha256 "6ab99f43b52130884ba7147e49375108780a1f0f84c09f1fb560ef1145495b66"
+      url "https://github.com/nanoxd/skl/releases/download/v0.5.1/skl-x86_64-apple-darwin.tar.gz"
+      sha256 "a70db4dac671a5ee98e1f803c08c5d0274bd94a6198f2fde8a580ccab986633c"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/nanoxd/skl/releases/download/v0.5.0/skl-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "e0f22917417b57a0d92d6a14c05557e5ab4c14ce9b334e17e367ed9ea9b09110"
+      url "https://github.com/nanoxd/skl/releases/download/v0.5.1/skl-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "cf59e0e413e500cec103c6bbc826035691a3079f3e7a6d2445aae188cbfa13fd"
     end
     on_intel do
-      url "https://github.com/nanoxd/skl/releases/download/v0.5.0/skl-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fac93ba71fb486148eeb6af6167aeb4ec358a31e21079ff17e646e8b080a13de"
+      url "https://github.com/nanoxd/skl/releases/download/v0.5.1/skl-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "47ac24ab51b1f9a8ec9bb78452c5b03b55f71cfbecdbfbf3b8106c6bf0b0e529"
     end
   end
 
