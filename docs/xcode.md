@@ -64,10 +64,22 @@ With Xcode installed, skl runs `xcrun agent skills export <staging-directory>`
 with the same limits as other app commands. The command gets a temporary `HOME`
 and a minimal environment, keeping only `DEVELOPER_DIR` so a non-default Xcode
 stays selected. The export must finish within 30 seconds by default. Set `timeout`
-on `[sources.xcode]` to allow up to 300. skl discovers the exported skills
-and publishes the selected ones into its store before linking them into agents. It
-never exports directly into an agent's directory. An existing manual Xcode export
-is a conflict, and `--force` backs it up before installing managed links.
+on `[sources.xcode]` to allow up to 300.
+
+Apple's exporter does not read the skills from disk. It asks a running Xcode in
+your login session for them, and launches one if needed. If that Xcode never
+connects back, the exporter retries for over a minute without printing anything,
+so skl reports that Xcode did not answer. The temporary `HOME` is not the cause,
+and a longer `timeout` only changes which error you see. Open the selected Xcode
+from the desktop, finish any setup or permission prompts, check that Settings >
+Intelligence > Model Context Protocol is on, then rerun the sync. The cached
+skills, links, and lock entries stay as they were. A machine with no usable cache
+cannot install these skills until an export succeeds.
+
+skl discovers the exported skills and publishes the selected ones into its store
+before linking them into agents. It never exports directly into an agent's
+directory. An existing manual Xcode export is a conflict, and `--force` backs it
+up before installing managed links.
 
 ## Updates and the lockfile
 

@@ -11,6 +11,10 @@ All notable changes to this project are documented here.
   real run would delete, using the code that deletes them. Real runs list what they
   deleted. Previews that cannot run an app's export say that it may replace cached
   snapshots.
+- When Xcode does not answer `xcrun agent skills export`, the error says so and how
+  to fix it, instead of only `command timed out after 30s`. Apple's tool needs a
+  running Xcode that accepts its connection, which skl cannot provide. Timeouts of
+  any app command now include what the command printed to stderr.
 - A dry run no longer announces plugin changes for an agent that isn't installed.
 
 ## [0.5.0] - 2026-12-14

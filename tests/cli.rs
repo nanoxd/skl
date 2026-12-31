@@ -7602,3 +7602,62 @@ fn dry_run_says_an_export_may_replace_cached_snapshots() {
         );
     }
 }
+
+#[test]
+fn unanswered_xcode_export_explains_itself_and_keeps_the_install() {
+    for failure in ["silent", "unreachable"] {
+        let e = Env::new();
+        e.write_manifest(
+            "[sources.xcode]\napp = 'xcode'\ntimeout = 2\nos = ['macos', 'linux']\nskills = '*'\n",
+        );
+        e.export_xcode(&[("alpha", "working")], "Xcode 27");
+        assert!(e.xcode(&["sync"]).status.success());
+        let lock = fs::read(e.config("skills.lock")).unwrap();
+        let cached = e.cached();
+        fs::write(e.remotes.join(failure), "").unwrap();
+        for args in [&["sync"][..], &["update", "--plan", "review.toml"]] {
+            let out = e.xcode(args);
+            assert!(!out.status.success());
+            let err = out.stderr_text();
+            assert!(
+                err.contains("Xcode did not answer the skills export"),
+                "{err}"
+            );
+            assert!(
+                err.contains("Open the Xcode that `xcode-select -p`"),
+                "{err}"
+            );
+            // The underlying failure stays visible.
+            let cause = match failure {
+                "silent" => "command timed out after 2s",
+                _ => "connectionTimedOut",
+            };
+            assert!(err.contains(cause), "{err}");
+        }
+        assert!(!e.home.join("review.toml").exists());
+        assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+        assert_eq!(e.cached(), cached);
+        assert!(body(&e.codex("alpha")).contains("working"));
+        assert!(e.xcode(&["sync", "--locked"]).status.success());
+    }
+    // Other export failures keep their own advice.
+    let e = Env::new();
+    e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
+    e.export_xcode(&[("alpha", "v1")], "Xcode 27");
+    fs::write(e.remotes.join("fail"), "").unwrap();
+    let err = e.xcode(&["sync"]).stderr_text();
+    assert!(err.contains("Xcode setup incomplete"), "{err}");
+    assert!(!err.contains("did not answer"), "{err}");
+}
+
+#[test]
+fn command_timeouts_include_what_the_command_printed() {
+    let e = Env::new();
+    e.app_setup("timeout = 1", false);
+    fs::write(e.remotes.join("mode"), "timeout-stderr").unwrap();
+    let err = e.app(&["sync"]).stderr_text();
+    assert!(
+        err.contains("command timed out after 1s: waiting for the app"),
+        "{err}"
+    );
+}

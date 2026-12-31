@@ -42,6 +42,14 @@ fn main() {
     } else {
         assert_eq!(&args[..3], &["agent", "skills", "export"]);
         assert_eq!(args.len(), 4);
+        if root.join("silent").exists() {
+            // Apple's exporter prints nothing while it retries an unresponsive Xcode.
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+        if root.join("unreachable").exists() {
+            eprintln!("error: Could not connect to Xcode (PID 1): connectionTimedOut(pid: 1, timeout: 5.0 seconds)");
+            std::process::exit(1);
+        }
         if root.join("temporary-files").exists() {
             // Exporters may create and remove scratch files beneath TMPDIR.
             let scratch = std::env::temp_dir().join("scratch");
