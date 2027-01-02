@@ -47,8 +47,8 @@ impl Env {
         eprintln!(
             "$ skl {}\n{}{}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            out.stdout_text(),
+            out.stderr_text()
         );
         out
     }
@@ -56,13 +56,13 @@ impl Env {
     fn ok(&self, args: &[&str]) -> String {
         let out = self.skl(args);
         assert!(out.status.success(), "skl {args:?} failed");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        out.stdout_text()
     }
 
     fn fails(&self, args: &[&str]) -> String {
         let out = self.skl(args);
         assert!(!out.status.success(), "skl {args:?} should fail");
-        String::from_utf8_lossy(&out.stderr).into_owned()
+        out.stderr_text()
     }
 
     /// Creates a repo with a SKILL.md in each `(dir, frontmatter name)`, returning its URL.
@@ -83,6 +83,18 @@ impl Env {
 
     fn config(&self, file: &str) -> PathBuf {
         self.home.join(".config/skl").join(file)
+    }
+
+    fn manifest(&self) -> String {
+        fs::read_to_string(self.config("skills.toml")).unwrap()
+    }
+
+    fn lock_text(&self) -> String {
+        String::from_utf8(self.lock_bytes()).unwrap()
+    }
+
+    fn lock_bytes(&self) -> Vec<u8> {
+        fs::read(self.config("skills.lock")).unwrap()
     }
 
     fn write_manifest(&self, text: &str) {
@@ -111,6 +123,21 @@ impl Env {
     }
 }
 
+trait Text {
+    fn stdout_text(&self) -> String;
+    fn stderr_text(&self) -> String;
+}
+
+impl Text for Output {
+    fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
 fn write_skill(dir: &Path, name: &str, body: &str) {
     fs::create_dir_all(dir).unwrap();
     fs::write(
@@ -134,12 +161,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .current_dir(dir)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    assert!(out.status.success(), "git {args:?}: {}", out.stderr_text());
+    out.stdout_text().trim().to_string()
 }
 
 fn commit(dir: &Path, message: &str) -> String {
@@ -160,12 +183,12 @@ fn add_links_into_every_agent_and_writes_lock() {
 
     env.ok(&["add", &url]);
 
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     assert!(
         manifest.contains(&format!("notes = \"{url}\"")),
         "{manifest}"
     );
-    let lock = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let lock = env.lock_text();
     assert!(lock.contains(&head), "{lock}");
     assert!(env.claude("notes").is_symlink());
     assert!(env.codex("notes").is_symlink());
@@ -173,7 +196,7 @@ fn add_links_into_every_agent_and_writes_lock() {
 
     let again = env.ok(&["sync"]);
     assert!(again.starts_with("Up to date: 1 skill"), "{again}");
-    assert_eq!(lock, fs::read_to_string(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_text());
 }
 
 #[test]
@@ -194,11 +217,7 @@ fn lock_pins_commits_until_update() {
     let out = env.ok(&["update"]);
     assert!(out.contains('↑'), "{out}");
     assert!(body(&env.claude("notes")).contains("v2"));
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains(&new_head)
-    );
+    assert!(env.lock_text().contains(&new_head));
     assert_eq!(
         env.store_commits(),
         1,
@@ -243,11 +262,7 @@ fn remove_prunes_links_and_store() {
     env.ok(&["sync"]);
     assert!(!env.claude("beta").exists());
     assert_eq!(env.store_commits(), 0);
-    assert!(
-        !fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("beta")
-    );
+    assert!(!env.lock_text().contains("beta"));
 }
 
 #[test]
@@ -296,11 +311,7 @@ fn picks_skills_by_frontmatter_name() {
     assert!(err.contains("pick with --skill"), "{err}");
 
     env.ok(&["add", &url, "--skill", "migrating-projects"]);
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("subdir = \"skills/migrate\"")
-    );
+    assert!(env.lock_text().contains("subdir = \"skills/migrate\""));
     assert!(env.claude("migrating-projects").join("SKILL.md").is_file());
 
     let err = env.fails(&["add", &url, "--skill", "nope"]);
@@ -375,7 +386,7 @@ fn local_skills_link_straight_to_their_directory() {
     write_skill(&dir, "mine", "local");
 
     env.ok(&["add", "dotfiles/skills/mine"]);
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     assert!(
         manifest.contains("path = \"~/dotfiles/skills/mine\""),
         "{manifest}"
@@ -468,11 +479,7 @@ fn prefers_skills_outside_hidden_mirrors() {
         &[(".tool/skills/focus", "focus"), ("skills/focus", "focus")],
     );
     env.ok(&["add", &url]);
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("subdir = \"skills/focus\"")
-    );
+    assert!(env.lock_text().contains("subdir = \"skills/focus\""));
 }
 
 #[test]
@@ -480,7 +487,7 @@ fn failed_update_keeps_the_working_install() {
     let env = Env::new();
     let url = env.repo("notes", &[("", "notes")]);
     env.ok(&["add", &url]);
-    let lock = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let lock = env.lock_text();
 
     // The remote disappears, as if the network were down.
     fs::rename(env.remote("notes"), env.remotes.join("gone")).unwrap();
@@ -496,7 +503,7 @@ fn failed_update_keeps_the_working_install() {
         "links must survive a failed update"
     );
     assert!(body(&env.codex("notes")).contains("v1"));
-    assert_eq!(lock, fs::read_to_string(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_text());
 }
 
 #[test]
@@ -722,7 +729,7 @@ fn profiles_limit_which_skills_install() {
     env.ok(&["sync"]);
     assert!(env.claude("everywhere").is_symlink());
     assert!(!env.claude("personal").exists());
-    let lock = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let lock = env.lock_text();
     assert!(
         !lock.contains("[skills.personal]"),
         "inactive skills aren't resolved"
@@ -738,7 +745,7 @@ fn profiles_limit_which_skills_install() {
     );
     env.ok(&["sync"]);
     assert!(env.claude("personal").is_symlink());
-    let with_personal = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let with_personal = env.lock_text();
 
     // A machine without the profile prunes the links but leaves the lock entry alone.
     env.ok(&["profile", "clear"]);
@@ -746,10 +753,7 @@ fn profiles_limit_which_skills_install() {
     commit(&env.remote("personal"), "v2");
     env.ok(&["update"]);
     assert!(!env.claude("personal").exists(), "owned links are pruned");
-    assert_eq!(
-        with_personal,
-        fs::read_to_string(env.config("skills.lock")).unwrap()
-    );
+    assert_eq!(with_personal, env.lock_text());
     let err = env.fails(&["update", "personal"]);
     assert!(err.contains("isn't in this machine's profiles"), "{err}");
 
@@ -918,27 +922,22 @@ fn empty_and_relative_xdg_directories_use_defaults() {
     }
 }
 
+fn compile_fixture(source: &str, binary: &str, edition: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new("rustc")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{source}.rs")))
+        .args(["--edition", edition, "-o"])
+        .arg(dir.path().join(binary))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output.stderr_text());
+    dir
+}
+
 fn fake_xcrun() -> &'static Path {
     static BIN: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let output = Command::new("rustc")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/xcrun.rs"
-            ))
-            .arg("-o")
-            .arg(dir.path().join("xcrun"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        dir
-    })
-    .path()
+    BIN.get_or_init(|| compile_fixture("xcrun", "xcrun", "2015"))
+        .path()
 }
 
 impl Env {
@@ -1005,11 +1004,7 @@ fn xcode_all_refreshes_and_records_provenance() {
     assert!(env.xcode(&["sync"]).status.success());
     let old = fs::read_link(env.codex("alpha")).unwrap();
     assert!(body(&env.claude("alpha")).contains("v1"));
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("Build version A")
-    );
+    assert!(env.lock_text().contains("Build version A"));
     assert!(env.xcode(&["sync"]).status.success());
     assert_eq!(old, fs::read_link(env.codex("alpha")).unwrap());
     env.export_xcode(
@@ -1037,15 +1032,15 @@ fn xcode_selected_missing_and_failed_exports_preserve_install() {
     assert!(env.xcode(&["sync"]).status.success());
     assert!(!env.codex("beta").exists());
     assert!(!env.claude("alpha").exists());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let target = fs::read_link(env.codex("alpha")).unwrap();
     env.export_xcode(&[("renamed", "v2")], "Xcode 28");
     assert!(!env.xcode(&["sync"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert_eq!(target, fs::read_link(env.codex("alpha")).unwrap());
     fs::write(env.remotes.join("fail"), "").unwrap();
     assert!(!env.xcode(&["sync"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(body(&env.codex("alpha")).contains("v1"));
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = []\n");
     // Removing the selection also works when Xcode is unavailable.
@@ -1067,13 +1062,13 @@ fn xcode_dry_run_and_locked_do_not_invoke_exporter() {
     assert!(!env.remotes.join("called").exists());
     assert!(env.xcode(&["sync"]).status.success());
     fs::remove_file(env.remotes.join("called")).unwrap();
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     assert!(env.xcode(&["sync", "--locked"]).status.success());
     assert!(!env.remotes.join("called").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = ['alpha', 'beta']\n");
     assert!(!env.xcode(&["sync", "--locked"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
 }
 
 #[test]
@@ -1102,12 +1097,12 @@ fn xcode_invalid_exports_preserve_previous_content() {
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
     env.export_xcode(&[("alpha", "v1")], "Xcode 27");
     assert!(env.xcode(&["sync"]).status.success());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let skill = env.remotes.join("export/alpha/SKILL.md");
     fs::remove_file(&skill).unwrap();
     std::os::unix::fs::symlink(env.config("skills.toml"), &skill).unwrap();
     assert!(!env.xcode(&["sync"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(body(&env.codex("alpha")).contains("v1"));
 }
 
@@ -1119,12 +1114,12 @@ fn xcode_profiles_skip_export_and_preserve_lock() {
     assert!(env.xcode(&["sync"]).status.success());
     assert!(!env.remotes.join("called").exists());
     assert!(env.xcode(&["--profile", "mac", "sync"]).status.success());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     fs::remove_file(env.remotes.join("called")).unwrap();
     assert!(env.xcode(&["sync"]).status.success());
     assert!(!env.remotes.join("called").exists());
     assert!(!env.codex("alpha").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
 
     // A retained pin must be usable without another export.
     fs::remove_dir_all(env.remotes.join("export")).unwrap();
@@ -1132,7 +1127,7 @@ fn xcode_profiles_skip_export_and_preserve_lock() {
     assert!(restored.status.success(), "{restored:?}");
     assert!(!env.remotes.join("called").exists());
     assert!(body(&env.codex("alpha")).contains("v1"));
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
 }
 
 #[test]
@@ -1146,11 +1141,11 @@ fn xcode_targeted_update_only_refreshes_requested_skill() {
     assert!(body(&env.codex("alpha")).contains("v2"));
     assert!(body(&env.codex("beta")).contains("v1"));
     assert!(!env.codex("gamma").exists());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let count = env.store_commits();
     env.export_xcode(&[("alpha", "v3")], "Xcode 29");
     assert!(!env.xcode(&["update", "unknown"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert_eq!(count, env.store_commits());
 }
 
@@ -1173,7 +1168,11 @@ fn xcode_rejects_invalid_config_and_duplicate_sources() {
     );
     let output = env.xcode(&["sync"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicts with another declaration"));
+    assert!(
+        output
+            .stderr_text()
+            .contains("conflicts with another declaration")
+    );
     assert_eq!(env.store_commits(), 0);
     assert!(!env.codex("alpha").exists());
 }
@@ -1192,7 +1191,7 @@ fn xcode_frontmatter_order_does_not_change_snapshot() {
     .unwrap();
     fs::set_permissions(&skill, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(env.xcode(&["sync"]).status.success());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let target = fs::read_link(env.codex("alpha")).unwrap();
     fs::set_permissions(&skill, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(
@@ -1202,7 +1201,7 @@ fn xcode_frontmatter_order_does_not_change_snapshot() {
     .unwrap();
     fs::set_permissions(&skill, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(env.xcode(&["sync"]).status.success());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert_eq!(target, fs::read_link(env.codex("alpha")).unwrap());
     assert!(body(&env.codex("alpha")).contains("description: |\n  First line\n  Second line\n"));
 }
@@ -1213,14 +1212,14 @@ fn xcode_locked_requires_verified_wildcard_coverage() {
     env.export_xcode(&[("alpha", "v1"), ("beta", "v1")], "Xcode 27");
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = ['alpha']\n");
     assert!(env.xcode(&["sync"]).status.success());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
     fs::remove_file(env.remotes.join("called")).unwrap();
     let result = env.xcode(&["sync", "--locked"]);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("wildcard coverage"));
+    assert!(result.stderr_text().contains("wildcard coverage"));
     assert!(!env.remotes.join("called").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(env.codex("alpha").exists());
     assert!(!env.codex("beta").exists());
 
@@ -1231,7 +1230,7 @@ fn xcode_locked_requires_verified_wildcard_coverage() {
     fs::remove_file(env.remotes.join("fail")).unwrap();
     assert!(env.xcode(&["sync"]).status.success());
     assert!(env.codex("beta").exists());
-    let complete = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let complete = env.lock_text();
     let mut uncovered: toml::Table = toml::from_str(&complete).unwrap();
     let xcode = uncovered["sources"]["xcode"].as_table_mut().unwrap();
     assert!(xcode["members"].get("beta").is_some());
@@ -1302,7 +1301,7 @@ fn os_filters_skip_git_and_local_skills_and_preserve_lock() {
     env.ok(&["--profile", "work", "sync"]);
     assert!(env.codex("notes").exists());
     assert!(env.codex("local").exists());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     env.write_manifest(&manifest(other_os()));
     let preview = env.ok(&["--profile", "work", "sync", "--dry-run"]);
     assert!(preview.contains("links removed"));
@@ -1314,7 +1313,7 @@ fn os_filters_skip_git_and_local_skills_and_preserve_lock() {
     );
     assert!(!env.codex("notes").exists());
     assert!(!env.codex("local").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(
         env.ok(&["--profile", "work", "list"])
             .contains(&format!("only on {}", other_os()))
@@ -1338,13 +1337,13 @@ fn xcode_os_filter_skips_export_and_preserves_coverage() {
     env.export_xcode(&[("alpha", "v1")], "Xcode 27");
     env.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
     assert!(env.xcode(&["sync"]).status.success());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     fs::remove_file(env.remotes.join("called")).unwrap();
     env.write_manifest(&format!("[xcode]\nos = ['{}']\nskills = '*'\n", other_os()));
     assert!(env.xcode(&["sync", "--locked"]).status.success());
     assert!(!env.remotes.join("called").exists());
     assert!(!env.codex("alpha").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(!env.xcode(&["update", "alpha"]).status.success());
     assert!(!env.remotes.join("called").exists());
     assert!(
@@ -1450,7 +1449,7 @@ fn release_preparation_checks_the_cli_version_before_writing() {
     let version = env!("CARGO_PKG_VERSION");
     let wrong = prepare(&format!("v{version}-mismatch"));
     assert!(!wrong.status.success());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("doesn't match version"));
+    assert!(wrong.stderr_text().contains("doesn't match version"));
     assert_eq!(fs::read_to_string(&changelog).unwrap(), original);
     assert!(!notes.exists());
 
@@ -1553,11 +1552,7 @@ fn release_saves_to_advanced_branch_and_reruns_without_duplicate_commits() {
             .env("GIT_CONFIG_VALUE_0", "false")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "{}", output.stderr_text());
         let head = git(&remote, &["rev-parse", "main"]);
         if saved.is_empty() {
             saved = head;
@@ -1578,18 +1573,15 @@ fn agent_defaults_preserve_manifest_and_apply_on_sync() {
     write_skill(&env.home.join("local"), "demo", "v1");
     env.write_manifest("# keep this comment\n[skills]\ndemo = { path = '~/local' }\nonly-codex = { path = '~/local', agents = ['codex'] }\n");
     env.ok(&["sync"]);
-    let original = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let original = env.manifest();
     assert!(
         env.fails(&["agents", "set", "cursor", "typo-agent"])
             .contains("unknown agent")
     );
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        original
-    );
+    assert_eq!(env.manifest(), original);
     env.ok(&["agents", "set", "cursor", "opencode", "cursor"]);
     assert!(env.claude("demo").is_symlink()); // Setting alone does not sync.
-    let text = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let text = env.manifest();
     assert!(text.contains("# keep this comment"));
     assert!(text.contains("agents = ['codex']"));
     assert!(env.ok(&["agents"]).contains("cursor, opencode"));
@@ -1695,7 +1687,7 @@ fn saved_update_plan_pins_reviewed_commits_and_selection() {
         "[skills]\na = {{source = '{url}'}}\nb = {{source = '{url}'}}\n"
     ));
     e.ok(&["sync"]);
-    let initial_lock = fs::read(e.config("skills.lock")).unwrap();
+    let initial_lock = e.lock_bytes();
     let initial_state = fs::read(e.home.join(".local/share/skl/state.toml")).unwrap();
     write_skill(&e.remote("plans").join("a"), "a", "reviewed");
     write_skill(&e.remote("plans").join("b"), "b", "unselected");
@@ -1704,7 +1696,7 @@ fn saved_update_plan_pins_reviewed_commits_and_selection() {
     let plan = fs::read_to_string(e.home.join("review.toml")).unwrap();
     assert!(plan.contains(&reviewed));
     assert!(plan.contains("+reviewed"));
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), initial_lock);
+    assert_eq!(e.lock_bytes(), initial_lock);
     assert_eq!(
         fs::read(e.home.join(".local/share/skl/state.toml")).unwrap(),
         initial_state
@@ -1781,10 +1773,7 @@ fn saved_update_plan_does_not_overwrite_or_write_managed_locations() {
     assert!(!e.config("skills.lock").exists());
     std::os::unix::fs::symlink(e.config("skills.toml"), e.home.join("alias")).unwrap();
     e.fails(&["update", "--plan", "alias"]);
-    assert_eq!(
-        fs::read_to_string(e.config("skills.toml")).unwrap(),
-        "[skills]\n"
-    );
+    assert_eq!(e.manifest(), "[skills]\n");
     e.fails(&["update", "--plan", "other.toml", "--dry-run"]);
     e.fails(&["update", "a", "--apply-plan", "review.toml"]);
     e.fails(&[
@@ -1807,7 +1796,7 @@ fn saved_update_plan_fails_without_artifact_for_missing_skill_or_xcode() {
     fs::write(e.remotes.join("fail"), "unavailable").unwrap();
     let output = e.xcode(&["update", "--plan", "review.toml"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Xcode"));
+    assert!(output.stderr_text().contains("Xcode"));
     assert!(!e.home.join("review.toml").exists());
 }
 
@@ -1850,7 +1839,7 @@ fn saved_update_plan_rejects_changed_resolved_agent_destinations() {
         ],
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("stale"));
+    assert!(output.stderr_text().contains("stale"));
 }
 
 #[test]
@@ -2039,7 +2028,7 @@ fn doctor_is_read_only_and_filters_inactive_skills() {
     let before = fs::read(env.config("skills.toml")).unwrap();
     let out = env.skl(&["--profile", "work", "doctor"]);
     assert!(!out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = out.stdout_text();
     assert!(text.contains("missing-local-skill"));
     assert!(text.contains("missing-link"));
     assert_eq!(before, fs::read(env.config("skills.toml")).unwrap());
@@ -2059,7 +2048,7 @@ fn doctor_accepts_matching_user_links_without_claiming_ownership() {
     fs::remove_file(&state).unwrap();
     let out = env.skl(&["doctor"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("No problems found"));
+    assert!(out.stdout_text().contains("No problems found"));
     assert!(!state.exists());
     assert_eq!(
         fs::read_link(env.codex("local")).unwrap(),
@@ -2080,7 +2069,7 @@ fn doctor_reports_repointed_broken_and_stale_owned_links() {
     let state = fs::read(env.home.join(".local/share/skl/state.toml")).unwrap();
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = out.stdout_text();
     for code in ["stale-state", "broken-link", "link-conflict"] {
         assert!(text.contains(code), "{text}");
     }
@@ -2103,7 +2092,7 @@ fn doctor_rejects_symlinked_cached_skill_file_without_network() {
     fs::remove_dir_all(env.remote("repo")).unwrap();
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("invalid-cache"));
+    assert!(out.stdout_text().contains("invalid-cache"));
     assert!(
         fs::symlink_metadata(&skill_file)
             .unwrap()
@@ -2141,7 +2130,7 @@ fn doctor_checks_tools_only_for_enabled_sources() {
     env.write_manifest("[skills]\nabsent = 'example/absent'\n");
     let out = env.skl_with_env(&["doctor"], &[("PATH", empty_path.as_os_str())]);
     assert!(!out.status.success());
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = out.stdout_text();
     assert!(text.contains("`git` is not executable"));
     assert!(text.contains("`tar` is not executable"));
     assert!(text.contains("not-locked"));
@@ -2158,7 +2147,7 @@ fn doctor_reports_stale_git_lock_entries() {
     fs::remove_file(env.home.join(".local/share/skl/state.toml")).unwrap();
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("stale-lock"));
+    assert!(out.stdout_text().contains("stale-lock"));
 }
 
 #[test]
@@ -2167,12 +2156,12 @@ fn doctor_checks_cached_xcode_selection_without_exporting() {
     env.write_manifest("[xcode]\nskills = ['example']\nos = ['macos', 'linux']\n");
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("invalid-cache: example"));
+    assert!(out.stdout_text().contains("invalid-cache: example"));
     env.write_manifest("[xcode]\nskills = '*'\nos = ['macos', 'linux']\n");
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(
+        out.stdout_text().contains(
             "source-not-locked: installation (~/.config/skl/skills.lock): source `xcode`"
         )
     );
@@ -2189,7 +2178,7 @@ fn doctor_checks_cached_xcode_selection_without_exporting() {
     .unwrap();
     let out = env.skl(&["doctor"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("stale-lock"));
+    assert!(out.stdout_text().contains("stale-lock"));
     assert!(!env.home.join(".local/share/skl").exists());
 }
 
@@ -2201,11 +2190,7 @@ fn doctor_allows_retained_git_lock_for_inactive_local_replacement() {
     env.ok(&["sync"]);
     env.write_manifest("[skills]\nexample = { path = '~/local', profiles = ['inactive'] }\n");
     env.ok(&["sync"]);
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("[skills.example]")
-    );
+    assert!(env.lock_text().contains("[skills.example]"));
     assert!(env.ok(&["doctor"]).contains("No problems found"));
 }
 
@@ -2237,17 +2222,13 @@ fn doctor_reports_unreadable_local_skill_file() {
     if fs::File::open(&file).is_err() {
         let out = env.skl(&["doctor"]);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("unreadable"));
+        assert!(out.stdout_text().contains("unreadable"));
     }
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 fn json_output(out: &Output) -> serde_json::Value {
-    assert!(
-        out.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.stderr.is_empty(), "{}", out.stderr_text());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["schema_version"], 2);
     value
@@ -2361,10 +2342,7 @@ fn json_includes_git_provenance_owned_links_and_unmanaged_entries() {
     fs::write(env.codex("loose"), "user file").unwrap();
     std::os::unix::fs::symlink("loose", env.codex("alias")).unwrap();
     let state = env.home.join(".local/share/skl/state.toml");
-    let before = [
-        fs::read(&state).unwrap(),
-        fs::read(env.config("skills.lock")).unwrap(),
-    ];
+    let before = [fs::read(&state).unwrap(), env.lock_bytes()];
     let out = env.skl(&["list", "--json"]);
     assert!(out.status.success());
     let value = json_output(&out);
@@ -2387,13 +2365,7 @@ fn json_includes_git_provenance_owned_links_and_unmanaged_entries() {
     let out = env.skl(&["doctor", "--json"]);
     assert!(out.status.success());
     assert_eq!(json_output(&out)["status"], "ok");
-    assert_eq!(
-        before,
-        [
-            fs::read(state).unwrap(),
-            fs::read(env.config("skills.lock")).unwrap()
-        ]
-    );
+    assert_eq!(before, [fs::read(state).unwrap(), env.lock_bytes()]);
 }
 
 #[test]
@@ -2484,14 +2456,8 @@ fn discover_honors_ref_and_does_not_read_or_modify_installed_state() {
             .contains("old\told")
     );
     assert!(env.ok(&["discover", &url]).contains("new\tnew"));
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        "invalid manifest [[["
-    );
-    assert_eq!(
-        fs::read_to_string(env.config("skills.lock")).unwrap(),
-        "invalid lock"
-    );
+    assert_eq!(env.manifest(), "invalid manifest [[[");
+    assert_eq!(env.lock_text(), "invalid lock");
     assert_eq!(
         fs::read_to_string(data.join("state.toml")).unwrap(),
         "invalid state"
@@ -2584,7 +2550,7 @@ fn add_skill_options_and_existing_entry_are_preserved() {
         "work",
         "--no-sync",
     ]);
-    let text = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let text = env.manifest();
     let doc: toml::Value = toml::from_str(&text).unwrap();
     let skill = &doc["skills"]["example"];
     assert_eq!(skill["source"].as_str(), Some(url.as_str()));
@@ -2592,7 +2558,7 @@ fn add_skill_options_and_existing_entry_are_preserved() {
     assert_eq!(skill["os"].as_array().unwrap().len(), 2);
     assert_eq!(skill["profiles"][0].as_str(), Some("work"));
     env.ok(&["add", &url, "--agent", "claude-code", "--no-sync"]);
-    assert_eq!(fs::read_to_string(env.config("skills.toml")).unwrap(), text);
+    assert_eq!(env.manifest(), text);
     assert!(!env.config("skills.lock").exists());
 }
 
@@ -2656,7 +2622,7 @@ fn configure_resets_remove_overrides_without_expanding_shorthand() {
         "--all-profiles",
         "--no-sync",
     ]);
-    let text = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let text = env.manifest();
     assert!(text.contains("short = 'owner/repo' # unchanged"));
     let doc: toml::Value = toml::from_str(&text).unwrap();
     for name in ["inline", "normal"] {
@@ -2703,18 +2669,12 @@ fn configure_invalid_edits_are_atomic() {
         ],
     ] {
         env.fails(&args);
-        assert_eq!(
-            fs::read_to_string(env.config("skills.toml")).unwrap(),
-            original
-        );
+        assert_eq!(env.manifest(), original);
     }
     let invalid = "[skills]\nx = 'owner/repo'\ny = {path = '~/missing', bogus = true}\n";
     env.write_manifest(invalid);
     env.fails(&["configure", "x", "--agent", "codex", "--no-sync"]);
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        invalid
-    );
+    assert_eq!(env.manifest(), invalid);
 }
 
 #[test]
@@ -2767,17 +2727,11 @@ fn add_invalid_options_or_manifest_leave_manifest_unchanged() {
         "bad/profile",
         "--no-sync",
     ]);
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        original
-    );
+    assert_eq!(env.manifest(), original);
     let invalid = "[skills]\nx = {source = 'owner/repo', invalid = true}\n";
     env.write_manifest(invalid);
     env.fails(&["add", "./local", "--no-sync"]);
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        invalid
-    );
+    assert_eq!(env.manifest(), invalid);
 }
 
 #[test]
@@ -2799,7 +2753,7 @@ fn add_local_collection_all_preserves_unique_hidden_skills_and_relative_paths() 
     )
     .unwrap();
     env.ok(&["add", ".config/skl/collection", "--all"]);
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     assert!(manifest.contains("collection/visible"));
     assert!(!manifest.contains("~/"));
     assert!(!manifest.contains("linked-"));
@@ -2812,11 +2766,7 @@ fn add_local_collection_all_preserves_unique_hidden_skills_and_relative_paths() 
     assert!(env.claude("curated").exists());
     assert!(env.claude("next").exists());
     assert!(!env.claude("outside").exists());
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains("version = 3")
-    );
+    assert!(env.lock_text().contains("version = 3"));
 }
 
 #[test]
@@ -2842,12 +2792,9 @@ fn add_local_collection_selection_and_failures_are_atomic() {
     assert!(env.codex("one").exists());
     assert!(env.codex("second").exists());
     assert!(!env.claude("one").exists());
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     env.fails(&["add", "collection", "--all", "--ref", "main"]);
-    assert_eq!(
-        manifest,
-        fs::read_to_string(env.config("skills.toml")).unwrap()
-    );
+    assert_eq!(manifest, env.manifest());
 }
 
 #[test]
@@ -2890,15 +2837,12 @@ fn git_hidden_collections_coexist_with_visible_skills_and_reject_ambiguous_adds(
             (".experimental/b", "duplicate"),
         ],
     );
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     assert!(
         env.fails(&["add", &ambiguous, "--all", "--no-sync"])
             .contains("(.curated/a, .experimental/b)")
     );
-    assert_eq!(
-        manifest,
-        fs::read_to_string(env.config("skills.toml")).unwrap()
-    );
+    assert_eq!(manifest, env.manifest());
     let discovery = env.ok(&["discover", &ambiguous]);
     assert!(discovery.contains(".curated/a"));
     assert!(discovery.contains(".experimental/b"));
@@ -2951,10 +2895,7 @@ fn source_inputs_tree_urls_and_shorthand_normalize() {
         assert!(!discovered.contains("two\tskills/two"));
         env.ok(&["add", &tree]);
         assert!(env.claude("one").is_symlink());
-        let manifest: toml::Table = fs::read_to_string(env.config("skills.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let manifest: toml::Table = env.manifest().parse().unwrap();
         assert_eq!(manifest["skills"]["one"]["source"].as_str(), Some(hosted));
         assert_eq!(manifest["skills"]["one"]["ref"].as_str(), Some("main"));
         assert_eq!(
@@ -2987,11 +2928,7 @@ fn explicit_subdir_selects_hidden_duplicate_and_root() {
         &[("", "root"), ("visible", "same"), (".hidden", "same")],
     );
     env.ok(&["add", &url, "--subdir", ".hidden"]);
-    assert!(
-        fs::read_to_string(env.config("skills.lock"))
-            .unwrap()
-            .contains(".hidden")
-    );
+    assert!(env.lock_text().contains(".hidden"));
     env.ok(&["add", &url, "--subdir", "."]);
     assert!(env.claude("root").is_symlink());
     env.ok(&["sync", "--locked"]);
@@ -3017,11 +2954,7 @@ fn tree_url_explicit_slash_ref_and_conflicts() {
     let tree = "https://github.com/acme/catalog/tree/feature/topic/skills/one";
     assert!(env.fails(&["add", tree]).contains("specify --ref"));
     env.ok(&["add", tree, "--ref", "feature/topic"]);
-    assert!(
-        fs::read_to_string(env.config("skills.toml"))
-            .unwrap()
-            .contains("feature/topic")
-    );
+    assert!(env.manifest().contains("feature/topic"));
     assert!(
         env.fails(&["add", tree, "--ref", "main"])
             .contains("does not match")
@@ -3045,7 +2978,7 @@ fn project_scope_is_explicit_and_isolated_from_global_and_other_projects() {
     let url = e.repo("scopes", &[(".", "shared")]);
     e.ok(&["add", &url]);
     let global_target = fs::read_link(e.codex("shared")).unwrap();
-    let global_lock = fs::read(e.config("skills.lock")).unwrap();
+    let global_lock = e.lock_bytes();
     let a = e.home.join("project-a");
     let b = e.home.join("project-b");
     for root in [&a, &b] {
@@ -3063,7 +2996,7 @@ fn project_scope_is_explicit_and_isolated_from_global_and_other_projects() {
     assert!(!a.join(".agents/skills/shared").exists());
     assert!(b_target.join("SKILL.md").is_file());
     assert!(global_target.join("SKILL.md").is_file());
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), global_lock);
+    assert_eq!(e.lock_bytes(), global_lock);
     // Even with a project manifest in the working directory, scope is explicit.
     fs::write(e.home.join("skills.toml"), "invalid toml").unwrap();
     e.ok(&["sync", "--locked"]);
@@ -3149,11 +3082,7 @@ fn project_move_preserves_ownership_and_requires_force_for_old_links() {
     fs::rename(&a, &b).unwrap();
     // A copied/moved link is not owned by the new root's state.
     let output = e.skl(&["--project", b.to_str().unwrap(), "sync", "--locked"]);
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = format!("{}{}", output.stdout_text(), output.stderr_text());
     assert!(combined.contains("skl didn't create it"), "{combined}");
     assert_eq!(
         fs::read_link(b.join(".agents/skills/remote")).unwrap(),
@@ -3304,11 +3233,7 @@ fn search_encodes_queries_filters_limits_and_suggests_safe_commands_without_home
             "search", "rust", "a&b", "--owner", "Example", "--limit", "1",
         ],
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", out.stderr_text());
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("example/repo/-popular (20 installs)"));
     assert!(text.contains("skl add example/repo --skill=-popular"));
@@ -3345,10 +3270,7 @@ fn search_json_is_versioned_and_ignores_invalid_local_configuration() {
         })
     );
     server.join().unwrap();
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        "invalid TOML [[["
-    );
+    assert_eq!(env.manifest(), "invalid TOML [[[");
     assert!(!env.home.join(".local").exists());
 }
 
@@ -3641,14 +3563,14 @@ fn repository_groups_select_skills_and_inherit_overridable_defaults() {
             .unwrap()
             .contains("new b")
     );
-    let lock = fs::read_to_string(e.config("skills.lock")).unwrap();
+    let lock = e.lock_text();
     assert!(lock.contains("ref = \"v1\""));
     assert!(lock.contains("ref = \"main\""));
     e.ok(&["--profile", "work", "sync", "--locked"]);
     e.ok(&["sync"]);
     assert!(!e.codex("a").exists());
     assert!(!e.claude("b").exists());
-    assert_eq!(fs::read_to_string(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_text(), lock);
 }
 
 #[test]
@@ -3687,17 +3609,17 @@ fn repository_wildcard_locked_is_offline_and_checks_coverage_declaration() {
     assert!(e.fails(&["sync", "--locked"]).contains("coverage"));
     e.ok(&["sync"]);
     fs::remove_dir_all(e.remote("group")).unwrap();
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     e.ok(&["sync", "--locked"]);
     e.ok(&["list"]);
     e.ok(&["doctor"]);
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     e.write_manifest(&format!("{manifest}ref = 'other'\n"));
     assert!(
         e.fails(&["sync", "--locked"])
             .contains("coverage is out of date")
     );
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     e.write_manifest(&format!(
         "[repositories.tools]\nsource = '{url}'\nskills = ['a']\n"
     ));
@@ -3712,17 +3634,17 @@ fn repository_discovery_failure_preserves_lock_links_and_store() {
         "[repositories.tools]\nsource = '{url}'\nskills = '*'\n"
     ));
     e.ok(&["sync"]);
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     let target = fs::read_link(e.codex("a")).unwrap();
     // Ambiguous names fail the entire discovery, never publish partial coverage.
     write_skill(&e.remote("group").join("duplicate"), "a", "duplicate");
     commit(&e.remote("group"), "ambiguous skill");
     assert!(e.fails(&["sync"]).contains("ambiguous"));
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert_eq!(fs::read_link(e.codex("a")).unwrap(), target);
     fs::remove_dir_all(e.remote("group")).unwrap();
     assert!(e.fails(&["update"]).contains("previous install preserved"));
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert!(target.join("SKILL.md").is_file());
 }
 
@@ -3734,11 +3656,11 @@ fn repository_wildcards_filter_profiles_preserve_locks_and_reconcile_removed_mem
     e.ok(&["sync"]);
     assert!(!e.codex("a").exists());
     e.ok(&["--profile", "work", "sync"]);
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     let a_target = fs::read_link(e.codex("a")).unwrap();
     assert!(!e.claude("a").exists());
     e.ok(&["sync", "--locked"]);
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert!(!e.codex("a").exists());
     assert!(a_target.exists());
     let offline = e.remotes.join("offline");
@@ -3783,7 +3705,7 @@ fn repository_wildcard_dry_run_and_uncached_inspection_are_read_only() {
     ));
     let output = e.skl(&["list", "--json"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("source-not-locked"));
+    assert!(output.stdout_text().contains("source-not-locked"));
     e.ok(&["sync", "--dry-run"]);
     assert!(!e.config("skills.lock").exists());
     assert!(!e.home.join(".local/share/skl").exists());
@@ -3988,11 +3910,7 @@ fn completions_are_generated_without_configuration_or_side_effects() {
             .env("SKL_PROFILE", "invalid/profile")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{}", out.stderr_text());
         assert!(out.stderr.is_empty());
         let script = String::from_utf8(out.stdout).unwrap();
         assert!(
@@ -4023,7 +3941,7 @@ fn completions_require_a_supported_shell() {
         let out = env.skl(&args);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("<SHELL>"));
+        assert!(out.stderr_text().contains("<SHELL>"));
     }
     assert!(!env.home.join(".local").exists());
     assert!(!env.home.join(".config").exists());
@@ -4040,8 +3958,7 @@ fn repository_exclusions_filter_complete_coverage_and_allow_explicit_overrides()
     assert!(e.claude("b").exists());
     assert!(!e.codex("b").exists());
     assert!(e.codex("c").exists());
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.lock")).unwrap()).unwrap();
+    let lock: toml::Value = toml::from_str(&e.lock_text()).unwrap();
     assert_eq!(
         lock["sources"]["tools"]["members"]
             .as_table()
@@ -4066,7 +3983,7 @@ fn repository_exclusions_reconcile_safely_and_keep_dry_runs_read_only() {
     let manifest = format!("[repositories.tools]\nsource = '{url}'\nskills = '*'\n");
     e.write_manifest(&manifest);
     e.ok(&["sync"]);
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     let state_path = e.home.join(".local/share/skl/state.toml");
     let state = fs::read(&state_path).unwrap();
     let target = fs::read_link(e.codex("a")).unwrap();
@@ -4076,10 +3993,10 @@ fn repository_exclusions_reconcile_safely_and_keep_dry_runs_read_only() {
     fs::write(e.claude("a").join("mine"), "user").unwrap();
     e.write_manifest(&format!("{manifest}exclude = ['a']\n"));
     e.fails(&["sync", "--locked"]);
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert_eq!(fs::read_link(e.codex("a")).unwrap(), target);
     e.ok(&["sync", "--dry-run"]);
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert_eq!(fs::read(&state_path).unwrap(), state);
     assert_eq!(fs::read_link(e.codex("a")).unwrap(), target);
     e.ok(&["sync"]);
@@ -4089,10 +4006,10 @@ fn repository_exclusions_reconcile_safely_and_keep_dry_runs_read_only() {
         "user"
     );
     assert!(e.codex("b").exists());
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     fs::remove_dir_all(e.remote("group")).unwrap();
     e.ok(&["sync", "--locked"]);
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
 }
 
 #[test]
@@ -4105,10 +4022,7 @@ fn remove_wildcard_members_and_overrides_records_exclusions_atomically() {
     e.write_manifest(&manifest);
     e.ok(&["sync"]);
     e.fails(&["remove", "a", "missing"]);
-    assert_eq!(
-        fs::read_to_string(e.config("skills.toml")).unwrap(),
-        manifest
-    );
+    assert_eq!(e.manifest(), manifest);
     assert!(e.codex("a").exists());
     // Atomic writes follow a dotfile symlink while preserving comments.
     let dotfile = e.home.join("skills.toml");
@@ -4156,11 +4070,11 @@ fn repository_exclusions_validate_and_disabled_groups_remain_offline() {
     let url = e.repo("group", &[("a", "a"), ("b", "b")]);
     e.write_manifest(&format!("[repositories.tools]\nsource = '{url}'\nskills = '*'\nexclude = ['a']\nprofiles = ['work']\n"));
     e.ok(&["--profile", "work", "sync"]);
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     fs::remove_dir_all(e.remote("group")).unwrap();
     e.ok(&["sync"]);
     assert!(!e.codex("b").exists());
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     e.ok(&["--profile", "work", "sync", "--locked"]);
     assert!(e.codex("b").exists());
     assert!(!e.codex("a").exists());
@@ -4175,7 +4089,7 @@ fn remove_undiscovered_wildcard_override_handles_inline_tables() {
     assert!(e.fails(&["remove", "b"]).contains("previous `skl sync`"));
     assert_eq!(fs::read(e.config("skills.toml")).unwrap(), before);
     e.ok(&["remove", "a"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("# inline declarations"));
     let doc: toml::Value = toml::from_str(&text).unwrap();
     assert!(doc["skills"].as_table().unwrap().is_empty());
@@ -4229,7 +4143,7 @@ fn add_joins_a_declared_source_list_like_a_workspace_dependency() {
         "codex",
         "--no-sync",
     ]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(
         text.contains("skills = [\n  \"a\",\n  'b',\n  \"c\",\n  'd', # keep d\n  \"e\",\n]"),
         "{text}"
@@ -4240,7 +4154,7 @@ fn add_joins_a_declared_source_list_like_a_workspace_dependency() {
         e.ok(&["add", "acme/catalog@a", "--no-sync"])
             .contains("already in the manifest")
     );
-    assert_eq!(fs::read_to_string(e.config("skills.toml")).unwrap(), before);
+    assert_eq!(e.manifest(), before);
     // Settings a member doesn't inherit become a `source` override.
     let out = e.ok(&[
         "add",
@@ -4253,7 +4167,7 @@ fn add_joins_a_declared_source_list_like_a_workspace_dependency() {
     ]);
     assert!(out.contains("Added f to source `tools`\n"), "{out}");
     e.ok(&["add", "acme/catalog@g", "--ref", "next", "--no-sync"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     let doc: toml::Value = toml::from_str(&text).unwrap();
     let list: Vec<_> = doc["sources"]["tools"]["skills"]
         .as_array()
@@ -4278,13 +4192,13 @@ fn add_joins_a_declared_source_list_like_a_workspace_dependency() {
     }
     assert!(e.claude("f").is_symlink());
     assert!(!e.codex("f").exists());
-    let lock = fs::read_to_string(e.config("skills.lock")).unwrap();
+    let lock = e.lock_text();
     assert!(lock.contains("subdir = \".hidden/f\""));
     assert!(lock.contains("ref = \"next\""));
     e.ok(&["sync", "--locked"]);
     // A removed name takes its own line and comment with it.
     e.ok(&["remove", "d", "f"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(
         text.contains("skills = [\n  \"a\",\n  'b',\n  \"c\",\n  \"e\",\n]"),
         "{text}"
@@ -4315,8 +4229,7 @@ fn add_inherits_a_source_ref_unless_given_its_own() {
     );
     assert_eq!(fs::read(e.config("skills.toml")).unwrap(), before);
     e.ok(&["add", &url, "--skill", "b", "--ref", "main"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(
         doc["sources"]["tools"]["skills"].as_array().unwrap().len(),
         1
@@ -4351,8 +4264,7 @@ fn add_restores_wildcard_exclusions_and_references_alias_only_sources() {
     assert!(e.codex("a").is_symlink());
     e.ok(&["add", &other]);
     assert!(e.codex("x").is_symlink());
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert!(
         doc["sources"]["all"]["exclude"]
             .as_array()
@@ -4366,8 +4278,7 @@ fn add_restores_wildcard_exclusions_and_references_alias_only_sources() {
     e.ok(&["configure", "b", "--agent", "claude-code"]);
     assert!(e.claude("b").is_symlink());
     assert!(!e.codex("b").exists());
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(doc["skills"]["b"]["source"].as_str(), Some("all"));
 }
 
@@ -4394,18 +4305,17 @@ fn skills_name_declared_sources_with_source_and_older_spellings_still_work() {
         e.ok(&["add", &legacy, "--skill", "q", "--no-sync"])
             .contains("Added q to source `old`")
     );
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(doc["repositories"]["old"]["skills"][1].as_str(), Some("q"));
     // A bare reference gains settings as a table and returns to the string form.
     e.ok(&["configure", "x", "--agent", "claude-code", "--no-sync"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(
         text.contains("x = { source = \"refs\", agents = [\"claude-code\"] }"),
         "{text}"
     );
     e.ok(&["configure", "x", "--default-agents", "--no-sync"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("\nx = \"refs\"\n"), "{text}");
     e.ok(&["remove", "b"]);
     assert!(!e.codex("b").exists());
@@ -4447,7 +4357,7 @@ fn add_inserts_into_sorted_skills_tables() {
     let url = e.repo("catalog", &[("b", "b"), ("c", "c"), ("d", "d"), ("z", "z")]);
     e.write_manifest(&format!("[skills]\nb = '{url}' # first\nd = '{url}'\n"));
     e.ok(&["add", &url, "--skill", "c", "--no-sync"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     let keys: Vec<_> = text
         .lines()
         .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
@@ -4457,7 +4367,7 @@ fn add_inserts_into_sorted_skills_tables() {
     // An unsorted table keeps its order and gains the new entry last.
     e.write_manifest(&format!("[skills]\nd = '{url}'\nb = '{url}'\n"));
     e.ok(&["add", &url, "--skill", "c", "--no-sync"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     let keys: Vec<_> = text
         .lines()
         .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
@@ -4475,40 +4385,38 @@ fn configure_and_remove_source_list_members() {
     e.ok(&["sync"]);
     // An override moves the name out of the list, so it appears once.
     e.ok(&["configure", "b", "--agent", "codex"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("skills = ['a'] # list"), "{text}");
     assert!(text.contains("b = { source = \"tools\", agents = [\"codex\"] }"));
     assert!(e.codex("b").is_symlink());
     assert!(!e.claude("b").exists());
     // Resetting the last override moves it back.
     e.ok(&["configure", "b", "--default-agents"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("skills = ['a', \"b\"] # list"), "{text}");
     let doc: toml::Value = toml::from_str(&text).unwrap();
     assert!(doc["skills"].get("b").is_none());
     assert!(e.claude("b").is_symlink());
     // Resetting a listed member that has no override changes nothing.
     e.ok(&["configure", "a", "--default-agents"]);
-    assert_eq!(fs::read_to_string(e.config("skills.toml")).unwrap(), text);
+    assert_eq!(e.manifest(), text);
     // A legacy entry that also stays listed settles into one place.
     e.write_manifest(&format!(
         "[sources.tools]\nsource = '{url}'\nskills = ['a', 'b']\n[skills]\nb = {{ source = 'tools', agents = ['codex'] }}\n"
     ));
     e.ok(&["configure", "b", "--os", "macos", "--no-sync"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(
         doc["sources"]["tools"]["skills"].as_array().unwrap().len(),
         1
     );
     assert_eq!(doc["skills"]["b"]["os"][0].as_str(), Some("macos"));
     e.ok(&["remove", "a"]);
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("skills = []"), "{text}");
     assert!(!e.codex("a").exists());
     e.ok(&["remove", "b"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert!(doc["skills"].get("b").is_none());
     assert!(!e.codex("b").exists());
     assert!(e.fails(&["remove", "b"]).contains("isn't in the manifest"));
@@ -4523,8 +4431,7 @@ fn add_only_joins_non_github_repositories_written_the_same_way() {
         "[sources.tools]\nsource = '{bare}'\nskills = ['b']\n"
     ));
     e.ok(&["add", &plain, "--skill", "a", "--no-sync"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(doc["skills"]["a"].as_str(), Some(plain.as_str()));
     assert_eq!(
         doc["sources"]["tools"]["skills"].as_array().unwrap().len(),
@@ -4538,7 +4445,7 @@ fn add_only_joins_non_github_repositories_written_the_same_way() {
     ));
     let out = e.ok(&["add", path.to_str().unwrap(), "--skill", "a", "--no-sync"]);
     assert!(out.contains("Added a to source `tools`"), "{out}");
-    let text = fs::read_to_string(e.config("skills.toml")).unwrap();
+    let text = e.manifest();
     assert!(text.contains("skills = [\"a\", 'b']"), "{text}");
     assert!(!text.contains("[skills]"), "{text}");
 }
@@ -4572,8 +4479,7 @@ fn add_by_directory_name_to_a_wildcard_writes_a_reference() {
     ));
     e.ok(&["sync"]);
     e.ok(&["add", &url, "--skill", "lint"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(doc["skills"]["lint"].as_str(), Some("tools"));
     assert!(e.codex("lint").is_symlink());
     assert!(!e.codex("linter").exists());
@@ -4589,8 +4495,7 @@ fn resetting_a_wildcard_member_drops_its_entry() {
     assert!(!e.codex("alpha").exists());
     // The wildcard selects alpha again, so no `alpha = "team"` pins it.
     e.ok(&["configure", "alpha", "--default-agents"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert!(doc["skills"].get("alpha").is_none());
     assert!(e.codex("alpha").is_symlink());
     // An excluded member keeps its reference, which is what selects it.
@@ -4598,8 +4503,7 @@ fn resetting_a_wildcard_member_drops_its_entry() {
         "[sources.team]\nsource = '{url}'\nskills = '*'\nexclude = ['beta']\n[skills]\nbeta = {{ source = 'team', agents = ['codex'] }}\n"
     ));
     e.ok(&["configure", "beta", "--default-agents"]);
-    let doc: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let doc: toml::Value = toml::from_str(&e.manifest()).unwrap();
     assert_eq!(doc["skills"]["beta"].as_str(), Some("team"));
     assert!(e.codex("beta").is_symlink());
 }
@@ -4611,7 +4515,10 @@ fn adopt_snapshots_without_claiming_original_and_force_backs_it_up() {
     write_skill(&original, "review", "original");
     fs::write(original.join("notes.txt"), "keep me").unwrap();
     let out = env.skl(&["adopt", "review", "--from", "claude-code"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("existing paths remain conflicts"));
+    assert!(
+        out.stdout_text()
+            .contains("existing paths remain conflicts")
+    );
     let snapshot = env.config("local/review");
     assert_eq!(
         fs::read_to_string(snapshot.join("notes.txt")).unwrap(),
@@ -4635,11 +4542,7 @@ fn adopt_snapshots_without_claiming_original_and_force_backs_it_up() {
     );
     env.ok(&["sync", "--force"]);
     assert_eq!(fs::read_link(&original).unwrap(), snapshot);
-    assert!(
-        fs::read_to_string(env.config("skills.toml"))
-            .unwrap()
-            .contains("local/review")
-    );
+    assert!(env.manifest().contains("local/review"));
     env.fails(&["adopt", "review", "--from", "claude-code"]);
 }
 
@@ -4831,7 +4734,7 @@ fn adopt_rejects_missing_config_under_source_alias_without_writes() {
         &[("SKL_CONFIG_DIR", config.as_os_str())],
     );
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("inside the installed source"));
+    assert!(out.stderr_text().contains("inside the installed source"));
     assert!(!config.exists());
     assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
 }
@@ -4852,7 +4755,7 @@ fn adopt_allows_locally_excluded_cached_wildcard_member() {
     );
     env.ok(&["adopt", "review", "--from", "claude-code", "--no-sync"]);
     env.ok(&["sync"]);
-    let manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let manifest = env.manifest();
     assert!(manifest.contains("exclude = [\"review\"]"));
     assert!(manifest.contains("local/review"));
     assert_eq!(
@@ -4980,7 +4883,7 @@ fn verify_reports_missing_offline_baselines_and_rejects_root_symlinks() {
     let before = verification_snapshot(&e.home);
     let result = e.skl(&["verify"]);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("symlink"));
+    assert!(result.stdout_text().contains("symlink"));
     assert_eq!(verification_snapshot(&e.home), before);
     fs::remove_file(&target).unwrap();
     fs::rename(&moved, &target).unwrap();
@@ -5050,7 +4953,7 @@ fn verify_respects_project_scope_and_selected_names() {
     e.ok(&["--project", project_arg, "verify", "a"]);
     let result = e.skl(&["--project", project_arg, "verify"]);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("drift: b"));
+    assert!(result.stdout_text().contains("drift: b"));
     assert!(!e.config("skills.toml").exists());
     assert_eq!(verification_snapshot(&e.home), before);
 }
@@ -5074,7 +4977,7 @@ fn verify_xcode_digest_needs_no_tools_and_detects_content_changes() {
     fs::write(target.join("SKILL.md"), "altered").unwrap();
     let changed = e.skl_with_env(&["verify"], &[("PATH", no_tools.as_os_str())]);
     assert!(!changed.status.success());
-    assert!(String::from_utf8_lossy(&changed.stdout).contains("drift: example"));
+    assert!(changed.stdout_text().contains("drift: example"));
 }
 
 #[test]
@@ -5165,9 +5068,9 @@ fn saved_plan_freezes_wildcard_membership_and_pins() {
     write_skill(&e.remote("wildplan").join("b"), "b", "reviewed addition");
     write_skill(&e.remote("wildplan").join("a"), "a", "reviewed update");
     commit(&e.remote("wildplan"), "reviewed membership");
-    let before = fs::read(e.config("skills.lock")).unwrap();
+    let before = e.lock_bytes();
     e.ok(&["update", "--plan", "review.toml"]);
-    assert_eq!(before, fs::read(e.config("skills.lock")).unwrap());
+    assert_eq!(before, e.lock_bytes());
     assert!(!e.codex("b").exists());
     assert!(e.codex("gone").exists());
     let plan = fs::read_to_string(e.home.join("review.toml")).unwrap();
@@ -5198,11 +5101,7 @@ fn saved_plan_xcode_embeds_reviewed_content_and_applies_without_export() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir(e.remotes.join("export/apple/empty")).unwrap();
     let out = e.xcode(&["update", "--plan", "review.toml"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", out.stderr_text());
     assert!(!e.home.join(".local/share/skl").exists());
     assert!(!e.config("skills.lock").exists());
     let original = fs::read_to_string(e.home.join("review.toml")).unwrap();
@@ -5417,7 +5316,7 @@ fn saved_plan_xcode_partial_export_failure_preserves_previous_install() {
     e.write_manifest("[xcode]\nskills = ['a', 'b']\nos = ['macos', 'linux']\n");
     e.export_xcode(&[("a", "old a"), ("b", "old b")], "Xcode 27");
     assert!(e.xcode(&["sync"]).status.success());
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     e.export_xcode(&[("a", "new a")], "Xcode 28");
     assert!(
         !e.xcode(&["update", "--plan", "review.toml"])
@@ -5425,7 +5324,7 @@ fn saved_plan_xcode_partial_export_failure_preserves_previous_install() {
             .success()
     );
     assert!(!e.home.join("review.toml").exists());
-    assert_eq!(lock, fs::read(e.config("skills.lock")).unwrap());
+    assert_eq!(lock, e.lock_bytes());
     assert!(body(&e.codex("a")).contains("old a"));
     assert!(body(&e.codex("b")).contains("old b"));
 }
@@ -5442,7 +5341,7 @@ fn saved_plan_xcode_dry_apply_previews_replacement_and_detects_conflicts() {
             .status
             .success()
     );
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     let state = fs::read(e.home.join(".local/share/skl/state.toml")).unwrap();
     let output = e.ok(&["update", "--apply-plan", "review.toml", "--dry-run"]);
     assert!(output.contains("↑ a"), "{output}");
@@ -5456,7 +5355,7 @@ fn saved_plan_xcode_dry_apply_previews_replacement_and_detects_conflicts() {
     );
     assert!(body(&e.codex("a")).contains("old a"));
     assert!(!e.codex("b").exists());
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert_eq!(
         fs::read(e.home.join(".local/share/skl/state.toml")).unwrap(),
         state
@@ -5469,7 +5368,7 @@ fn saved_plan_xcode_dry_apply_previews_replacement_and_detects_conflicts() {
         fs::read_to_string(e.codex("b").join("user-file")).unwrap(),
         "keep"
     );
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
     assert_eq!(
         fs::read(e.home.join(".local/share/skl/state.toml")).unwrap(),
         state
@@ -5496,33 +5395,15 @@ fn saved_plan_wildcard_exclusions_preserve_complete_coverage() {
     assert!(!e.codex("a").exists());
     assert!(e.codex("b").exists());
     assert!(!e.codex("later").exists());
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.lock")).unwrap()).unwrap();
+    let lock: toml::Value = toml::from_str(&e.lock_text()).unwrap();
     assert!(lock["sources"]["team"]["members"].get("a").is_some());
     assert!(lock["skills"].get("a").is_none());
 }
 
 fn fake_app() -> &'static Path {
     static BIN: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let output = Command::new("rustc")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/app.rs"
-            ))
-            .args(["--edition", "2021", "-o"])
-            .arg(dir.path().join("skl-test-app"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        dir
-    })
-    .path()
+    BIN.get_or_init(|| compile_fixture("app", "skl-test-app", "2021"))
+        .path()
 }
 
 impl Env {
@@ -5557,11 +5438,7 @@ app = {{ command = ['skl-test-app', '{}'{export}], version-command = ['skl-test-
 
     fn app_ok(&self, args: &[&str]) -> String {
         let out = self.app(args);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{}", out.stderr_text());
         String::from_utf8(out.stdout).unwrap()
     }
 }
@@ -5572,13 +5449,13 @@ fn command_snapshots_refresh_report_provenance_and_do_not_churn() {
         let env = Env::new();
         env.app_setup("", directory);
         env.app_ok(&["sync"]);
-        let lock = fs::read(env.config("skills.lock")).unwrap();
+        let lock = env.lock_bytes();
         let target = fs::read_link(env.codex("app")).unwrap();
         assert!(body(&target).contains("version one"));
         assert!(String::from_utf8_lossy(&lock).contains("app 1.2.3"));
         assert!(target.to_string_lossy().contains("/store/commands/"));
         env.app_ok(&["sync"]);
-        assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+        assert_eq!(lock, env.lock_bytes());
         fs::write(
             env.remotes.join("content"),
             "# App skill
@@ -5610,7 +5487,7 @@ fn command_missing_unlinks_owned_links_preserves_lock_and_user_links() {
     let env = Env::new();
     env.app_setup("", false);
     env.app_ok(&["sync"]);
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let target = fs::read_link(env.codex("app")).unwrap();
     fs::remove_file(env.claude("app")).unwrap();
     let user = env.home.join("manual");
@@ -5620,10 +5497,10 @@ fn command_missing_unlinks_owned_links_preserves_lock_and_user_links() {
     fs::create_dir(&empty_path).unwrap();
     let out = env.skl_with_env(&["sync"], &[("PATH", empty_path.as_os_str())]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("unavailable"));
+    assert!(out.stdout_text().contains("unavailable"));
     assert!(!env.codex("app").exists());
     assert_eq!(fs::read_link(env.claude("app")).unwrap(), user);
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert!(target.exists());
     fs::remove_file(env.claude("app")).unwrap();
     // Locked uses the cache even without the executable.
@@ -5662,12 +5539,12 @@ fn command_failures_preserve_previous_install() {
             directory,
         );
         env.app_ok(&["sync"]);
-        let lock = fs::read(env.config("skills.lock")).unwrap();
+        let lock = env.lock_bytes();
         let target = fs::read_link(env.codex("app")).unwrap();
         fs::write(env.remotes.join("mode"), mode).unwrap();
         let out = env.app(&["update"]);
         assert!(!out.status.success(), "{mode} should fail");
-        assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap(), "{mode}");
+        assert_eq!(lock, env.lock_bytes(), "{mode}");
         assert_eq!(target, fs::read_link(env.codex("app")).unwrap(), "{mode}");
         assert!(body(&target).contains("version one"));
     }
@@ -5685,7 +5562,7 @@ fn command_locked_dry_run_read_only_and_configure_never_execute() {
     assert!(!env.app(&["sync", "--locked"]).status.success());
     env.app_ok(&["sync"]);
     fs::remove_file(env.remotes.join("ran")).unwrap();
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     for args in [
         vec!["sync", "--locked"],
         vec!["sync", "--dry-run"],
@@ -5700,7 +5577,7 @@ fn command_locked_dry_run_read_only_and_configure_never_execute() {
     ] {
         env.app_ok(&args);
         assert!(!env.remotes.join("ran").exists(), "{args:?}");
-        assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+        assert_eq!(lock, env.lock_bytes());
     }
 }
 
@@ -5711,11 +5588,11 @@ fn command_profile_os_gates_and_optional_paths() {
     env.app_ok(&["sync"]);
     assert!(!env.remotes.join("ran").exists());
     env.app_ok(&["--profile", "personal", "sync"]);
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     fs::remove_file(env.remotes.join("ran")).unwrap();
     env.app_ok(&["sync"]);
     assert!(!env.codex("app").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     let other = if cfg!(target_os = "macos") {
         "linux"
     } else {
@@ -5778,7 +5655,7 @@ fn command_initial_failure_and_missing_app_never_publish_content() {
     fs::write(env.remotes.join("mode"), "fail").unwrap();
     assert!(!env.app(&["sync"]).status.success());
     assert!(!env.codex("app").exists());
-    let lock = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let lock = env.lock_text();
     assert!(!lock.contains("commands.app"));
     assert!(env.skl(&["sync"]).status.success());
     assert!(!env.codex("app").exists());
@@ -5799,11 +5676,11 @@ fn command_permission_errors_and_missing_version_probe_preserve_snapshot() {
         env.remotes.display()
     ));
     env.ok(&["sync"]);
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     let target = fs::read_link(env.codex("app")).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(env.fails(&["sync"]).contains("not executable"));
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert_eq!(target, fs::read_link(env.codex("app")).unwrap());
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     env.write_manifest(&format!(
@@ -5812,7 +5689,7 @@ fn command_permission_errors_and_missing_version_probe_preserve_snapshot() {
         env.remotes.display()
     ));
     assert!(env.fails(&["sync"]).contains("version-command"));
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     assert_eq!(target, fs::read_link(env.codex("app")).unwrap());
 }
 
@@ -5826,22 +5703,22 @@ fn command_normalization_and_targeted_update() {
     )
     .unwrap();
     env.app_ok(&["sync"]);
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     fs::write(
         env.remotes.join("content"),
         "---\ndescription: Guide\nname: app\n---\n# skill\n",
     )
     .unwrap();
     env.app_ok(&["sync"]);
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
-    let mut manifest = fs::read_to_string(env.config("skills.toml")).unwrap();
+    assert_eq!(lock, env.lock_bytes());
+    let mut manifest = env.manifest();
     manifest.push_str("local = { path = '~/local' }\n");
     write_skill(&env.home.join("local"), "local", "local");
     env.write_manifest(&manifest);
     fs::remove_file(env.remotes.join("ran")).unwrap();
     env.app_ok(&["update", "local"]);
     assert!(!env.remotes.join("ran").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
 }
 
 #[test]
@@ -5864,8 +5741,7 @@ fn app_source_exports_select_and_override_like_any_source() {
     assert!(e.claude("alpha").is_symlink() && e.codex("alpha").is_symlink());
     assert!(e.codex("beta").is_symlink() && !e.claude("beta").exists());
     assert!(!e.codex("gamma").exists());
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.lock")).unwrap()).unwrap();
+    let lock: toml::Value = toml::from_str(&e.lock_text()).unwrap();
     assert_eq!(lock["version"].as_integer(), Some(3));
     // Members share the source's command and version, recording only a digest.
     assert!(lock.get("commands").is_none());
@@ -5886,8 +5762,7 @@ fn app_source_exports_select_and_override_like_any_source() {
     assert!(!e.remotes.join("ran").exists());
     assert!(!e.codex("alpha").exists());
     assert!(e.codex("beta").is_symlink());
-    let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(e.config("skills.toml")).unwrap()).unwrap();
+    let manifest: toml::Value = toml::from_str(&e.manifest()).unwrap();
     let excluded = manifest["sources"]["tools"]["exclude"].as_array().unwrap();
     assert!(excluded.iter().any(|v| v.as_str() == Some("alpha")));
     assert!(
@@ -5912,16 +5787,19 @@ fn xcode_is_an_app_source_that_skips_when_xcode_is_missing() {
     env.export_xcode(&[("alpha", "v1"), ("beta", "v1")], "Xcode 27");
     assert!(env.xcode(&["sync"]).status.success());
     assert!(env.codex("alpha").is_symlink());
-    let lock = fs::read(env.config("skills.lock")).unwrap();
+    let lock = env.lock_bytes();
     // A Mac with only the Command Line Tools skips Xcode like any missing app.
     fs::write(env.remotes.join("missing"), "").unwrap();
     fs::remove_file(env.remotes.join("called")).unwrap();
     let out = env.xcode(&["sync"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("xcode: app unavailable; skipping"));
+    assert!(
+        out.stdout_text()
+            .contains("xcode: app unavailable; skipping")
+    );
     assert!(!env.remotes.join("called").exists());
     assert!(!env.codex("alpha").exists());
-    assert_eq!(lock, fs::read(env.config("skills.lock")).unwrap());
+    assert_eq!(lock, env.lock_bytes());
     // The cached export still installs with --locked, without asking Xcode.
     assert!(env.xcode(&["sync", "--locked"]).status.success());
     assert!(body(&env.codex("alpha")).contains("v1"));
@@ -5930,8 +5808,7 @@ fn xcode_is_an_app_source_that_skips_when_xcode_is_missing() {
 
     // Configuring a member moves it out of the list into an override.
     env.ok(&["configure", "beta", "--agent", "codex", "--no-sync"]);
-    let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(env.config("skills.toml")).unwrap()).unwrap();
+    let manifest: toml::Value = toml::from_str(&env.manifest()).unwrap();
     assert_eq!(
         manifest["sources"]["xcode"]["skills"]
             .as_array()
@@ -5966,8 +5843,7 @@ fn version_two_xcode_locks_keep_working_and_migrate_on_the_next_export() {
     env.export_xcode(&[("alpha", "v1")], "Xcode 27");
     assert!(env.xcode(&["sync"]).status.success());
     // Rebuild what version 2 wrote: an [xcode] lock table and store/xcode content.
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(env.config("skills.lock")).unwrap()).unwrap();
+    let lock: toml::Value = toml::from_str(&env.lock_text()).unwrap();
     let digest = lock["sources"]["xcode"]["snapshots"]["alpha"]
         .as_str()
         .unwrap();
@@ -5991,14 +5867,14 @@ fn version_two_xcode_locks_keep_working_and_migrate_on_the_next_export() {
     fs::remove_file(env.remotes.join("called")).unwrap();
     assert!(env.xcode(&["sync", "--locked"]).status.success());
     assert!(!env.remotes.join("called").exists());
-    assert_eq!(fs::read_to_string(env.config("skills.lock")).unwrap(), old);
+    assert_eq!(env.lock_text(), old);
     assert_eq!(fs::read_link(env.codex("alpha")).unwrap(), legacy);
     assert!(env.ok(&["list"]).contains("app: xcode"));
     env.ok(&["verify"]);
 
     // The next export moves the snapshot under commands and upgrades the lock.
     assert!(env.xcode(&["sync"]).status.success());
-    let text = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let text = env.lock_text();
     let lock: toml::Value = toml::from_str(&text).unwrap();
     assert_eq!(lock["version"].as_integer(), Some(3));
     let xcode = &lock["sources"]["xcode"];
@@ -6013,11 +5889,7 @@ fn version_two_xcode_locks_keep_working_and_migrate_on_the_next_export() {
     assert!(env.xcode(&["sync", "--locked"]).status.success());
     // `remove` excludes a wildcard member, even under the [xcode] shorthand.
     env.ok(&["remove", "alpha"]);
-    assert!(
-        fs::read_to_string(env.config("skills.toml"))
-            .unwrap()
-            .contains("exclude = [\"alpha\"]")
-    );
+    assert!(env.manifest().contains("exclude = [\"alpha\"]"));
     assert!(!env.codex("alpha").exists());
 }
 
@@ -6065,17 +5937,11 @@ fn plugins_repo(env: &Env) -> String {
 }
 
 fn lock_toml(env: &Env) -> toml::Table {
-    fs::read_to_string(env.config("skills.lock"))
-        .unwrap()
-        .parse()
-        .unwrap()
+    env.lock_text().parse().unwrap()
 }
 
 fn manifest_toml(env: &Env) -> toml::Table {
-    fs::read_to_string(env.config("skills.toml"))
-        .unwrap()
-        .parse()
-        .unwrap()
+    env.manifest().parse().unwrap()
 }
 
 #[test]
@@ -6234,8 +6100,8 @@ fn collection_tree_urls_discover_and_add_one_scoped_source() {
     env.write_manifest(&format!("[skills]\nteach = '{other}'\n"));
     let out = env.skl(&["add", &format!("{tree}/{CLAUDE_PSTACK}"), "--all"]);
     assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = out.stdout_text();
+    let stderr = out.stderr_text();
     assert!(
         stdout.contains(&format!(
             "Added source `pstack` with every skill in {CLAUDE_PSTACK}"
@@ -6258,7 +6124,7 @@ fn collection_tree_urls_discover_and_add_one_scoped_source() {
         ),
         "{stderr}"
     );
-    let text = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let text = env.manifest();
     assert!(
         text.starts_with(&format!(
             "[sources.pstack]\nsource = \"https://github.com/acme/plugins\"\nref = \"main\"\nsubdir = \"{CLAUDE_PSTACK}\"\nskills = \"*\"\nexclude = [\"teach\"]\n"
@@ -6327,12 +6193,12 @@ fn add_from_duplicated_subtrees_names_the_collections_to_choose() {
             "{err}"
         );
     }
-    assert_eq!(fs::read_to_string(env.config("skills.toml")).unwrap(), "");
+    assert_eq!(env.manifest(), "");
 
     // Named skills from a collection record their own directories.
     let out = env.skl(&["add", &url, "--subdir", "pstack/skills", "-s", "teach"]);
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = out.stderr_text();
     assert!(
         stderr.contains("plugin `pstack` (pstack) also ships agents poteto-agent"),
         "{stderr}"
@@ -6467,26 +6333,8 @@ fn name_clashes_name_both_sources_and_the_exclude_that_resolves_them() {
 /// Fake `claude` and `codex` binaries, compiled once.
 fn fake_harness() -> &'static Path {
     static BIN: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("harness");
-        let output = Command::new("rustc")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/harness.rs"
-            ))
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        dir
-    })
-    .path()
+    BIN.get_or_init(|| compile_fixture("harness", "harness", "2015"))
+        .path()
 }
 
 impl Env {
@@ -6527,7 +6375,7 @@ impl Env {
     fn harness_ok(&self, args: &[&str]) -> String {
         let out = self.harness(args);
         assert!(out.status.success(), "skl {args:?} failed");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        out.stdout_text()
     }
 
     /// What the fake harness has installed, and every call it received.
@@ -6542,6 +6390,41 @@ impl Env {
             .join(agent)
             .join(plugin)
     }
+}
+
+#[test]
+fn updating_a_known_harness_keeps_other_harness_records() {
+    let env = Env::new();
+    let state = env.home.join(".local/share/skl/plugins/state.toml");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    fs::write(
+        &state,
+        r#"[[installed]]
+agent = "future-editor"
+name = "notes"
+id = "notes@skl"
+target = "/example/notes"
+"#,
+    )
+    .unwrap();
+    let url = plugins_repo(&env);
+    env.write_manifest(&format!(
+        "[plugins.pstack]\nsource = '{url}'\nagents = ['codex']\n"
+    ));
+    env.harness_ok(&["sync"]);
+    let saved: toml::Table = fs::read_to_string(state).unwrap().parse().unwrap();
+    let installs = saved["installed"].as_array().unwrap();
+    assert!(
+        installs
+            .iter()
+            .any(|r| r["agent"].as_str() == Some("future-editor")
+                && r["target"].as_str() == Some("/example/notes"))
+    );
+    assert!(
+        installs
+            .iter()
+            .any(|r| r["id"].as_str() == Some("pstack@skl"))
+    );
 }
 
 #[test]
@@ -6713,7 +6596,7 @@ fn plugins_uninstall_only_what_skl_installed_and_report_conflicts() {
     env.write_manifest(&format!("[plugins.pstack]\nsource = '{url}'\n"));
     let out = env.harness(&["sync"]);
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = out.stderr_text();
     assert!(
         stderr.contains("codex already has pstack@fixture-plugins installed outside skl"),
         "{stderr}"
@@ -6739,11 +6622,7 @@ fn plugins_uninstall_only_what_skl_installed_and_report_conflicts() {
     assert!(out.contains("uninstalled pstack@skl from codex"), "{out}");
     assert_eq!(env.fake("claude", "installed"), "");
     assert_eq!(env.fake("codex", "installed"), "other@elsewhere\n");
-    assert!(
-        !fs::read_to_string(env.config("skills.toml"))
-            .unwrap()
-            .contains("plugins")
-    );
+    assert!(!env.manifest().contains("plugins"));
     assert_eq!(lock_toml(&env)["version"].as_integer(), Some(3));
     assert!(lock_toml(&env).get("plugins").is_none());
     assert_eq!(env.store_commits(), 0);
@@ -6761,7 +6640,7 @@ fn plugin_install_failures_and_missing_harnesses_keep_what_worked() {
     let bin = env.harness_bin(&["claude"], shared.as_os_str());
     let out = env.skl_with_env(&["sync"], &[("PATH", bin.as_os_str())]);
     assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = out.stdout_text();
     assert!(
         stdout.contains("codex: `codex` isn't installed, so its plugins are skipped"),
         "{stdout}"
@@ -6777,28 +6656,13 @@ fn plugin_install_failures_and_missing_harnesses_keep_what_worked() {
     fs::write(fake.join("fail"), "").unwrap();
     let out = env.harness(&["sync"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("codex install"));
+    assert!(out.stderr_text().contains("codex install"));
     let list = env.harness(&["list"]);
     assert!(!list.status.success());
-    assert!(String::from_utf8_lossy(&list.stdout).contains("not installed for codex"));
+    assert!(list.stdout_text().contains("not installed for codex"));
     fs::remove_file(fake.join("fail")).unwrap();
     env.harness_ok(&["sync"]);
     assert_eq!(env.fake("codex", "installed"), "pstack@skl\n");
-}
-
-trait Text {
-    fn stdout_text(&self) -> String;
-    fn stderr_text(&self) -> String;
-}
-
-impl Text for Output {
-    fn stdout_text(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
-    }
-
-    fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
-    }
 }
 
 /// Commits a new version of the plugin's agent in both copies.
@@ -7011,7 +6875,7 @@ fn update_plans_review_and_apply_plugin_commits() {
     let url = plugins_repo(&env);
     env.write_manifest(&format!("[plugins.pstack]\nsource = '{url}'\n"));
     env.harness_ok(&["sync"]);
-    let before = fs::read_to_string(env.config("skills.lock")).unwrap();
+    let before = env.lock_text();
     change_plugin(&env, "agent v2");
 
     // Planning reviews the change without installing anything.
@@ -7019,10 +6883,7 @@ fn update_plans_review_and_apply_plugin_commits() {
     let calls = env.fake("codex", "log");
     let out = env.harness_ok(&["update", "--plan", plan.to_str().unwrap()]);
     assert!(out.contains("would update pstack@skl in codex"), "{out}");
-    assert_eq!(
-        fs::read_to_string(env.config("skills.lock")).unwrap(),
-        before
-    );
+    assert_eq!(env.lock_text(), before);
     assert_eq!(env.fake("codex", "log"), calls);
     let text = fs::read_to_string(&plan).unwrap();
     assert!(text.contains("version = 4"), "{text}");
@@ -7075,17 +6936,14 @@ fn add_plugin_checks_every_agent_before_writing_the_entry() {
         ])
         .contains("doesn't install plugins")
     );
-    assert_eq!(
-        fs::read_to_string(env.config("skills.toml")).unwrap(),
-        "[skills]\n"
-    );
+    assert_eq!(env.manifest(), "[skills]\n");
 
     let out = env.ok(&["add", &url, "--plugin", "pstack", "--no-sync"]);
     assert!(
         out.contains("Added plugin pstack: claude-code from harness/pstack/claude-code"),
         "{out}"
     );
-    let text = fs::read_to_string(env.config("skills.toml")).unwrap();
+    let text = env.manifest();
     assert_eq!(
         text,
         format!("[plugins.pstack]\nsource = \"{url}\"\n\n[skills]\n")
@@ -7123,7 +6981,7 @@ fn add_plugin_checks_every_agent_before_writing_the_entry() {
         "teach",
         "--no-sync",
     ]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = out.stderr_text();
     assert!(
         stderr.contains(&format!(
             "Install the whole plugin instead: skl add {url} --plugin pstack --subdir pstack"
@@ -7212,17 +7070,17 @@ fn failed_xcode_probe_preserves_owned_links_and_reports_selection() {
     e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
     e.export_xcode(&[("alpha", "working")], "Xcode 27");
     assert!(e.xcode(&["sync"]).status.success());
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     fs::write(e.remotes.join("invalid"), "").unwrap();
     let out = e.xcode(&["sync"]);
     assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = out.stderr_text();
     assert!(
         err.contains("xcode-select") && err.contains("invalid DEVELOPER_DIR"),
         "{err}"
     );
     assert!(body(&e.codex("alpha")).contains("working"));
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
 }
 
 #[test]
@@ -7233,7 +7091,7 @@ fn failed_git_launcher_cannot_save_an_empty_app_review() {
     std::os::unix::fs::symlink("/usr/bin/false", e.remotes.join("git")).unwrap();
     let out = e.xcode(&["update", "--plan", "review.toml"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("git diff failed"));
+    assert!(out.stderr_text().contains("git diff failed"));
     assert!(!e.home.join("review.toml").exists());
 }
 
@@ -7246,13 +7104,13 @@ fn xcode_explicit_selection_reaches_probe_export_and_version_and_preserves_links
     let selected = e.remotes.canonicalize().unwrap();
     let sync = || e.xcode_with_selection(&["sync"], Some(&selected));
     assert!(sync().status.success());
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     fs::write(e.remotes.join("missing"), "").unwrap();
     let result = sync();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("DEVELOPER_DIR"));
+    assert!(result.stderr_text().contains("DEVELOPER_DIR"));
     assert!(body(&e.codex("alpha")).contains("working"));
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
 }
 
 #[test]
@@ -7261,19 +7119,19 @@ fn xcode_license_failure_preserves_links_but_absent_tools_skip() {
     e.write_manifest("[xcode]\nos = ['macos', 'linux']\nskills = '*'\n");
     e.export_xcode(&[("alpha", "working")], "Xcode 27");
     assert!(e.xcode(&["sync"]).status.success());
-    let lock = fs::read(e.config("skills.lock")).unwrap();
+    let lock = e.lock_bytes();
     fs::write(e.remotes.join("license"), "").unwrap();
     let result = e.xcode(&["sync"]);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("license pending"));
+    assert!(result.stderr_text().contains("license pending"));
     assert!(body(&e.codex("alpha")).contains("working"));
     fs::remove_file(e.remotes.join("license")).unwrap();
     fs::write(e.remotes.join("no-tools"), "").unwrap();
     let result = e.xcode(&["sync"]);
     assert!(result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("app unavailable"));
+    assert!(result.stdout_text().contains("app unavailable"));
     assert!(!e.codex("alpha").is_symlink());
-    assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+    assert_eq!(e.lock_bytes(), lock);
 }
 
 #[test]
@@ -7612,7 +7470,7 @@ fn unanswered_xcode_export_explains_itself_and_keeps_the_install() {
         );
         e.export_xcode(&[("alpha", "working")], "Xcode 27");
         assert!(e.xcode(&["sync"]).status.success());
-        let lock = fs::read(e.config("skills.lock")).unwrap();
+        let lock = e.lock_bytes();
         let cached = e.cached();
         fs::write(e.remotes.join(failure), "").unwrap();
         for args in [&["sync"][..], &["update", "--plan", "review.toml"]] {
@@ -7635,7 +7493,7 @@ fn unanswered_xcode_export_explains_itself_and_keeps_the_install() {
             assert!(err.contains(cause), "{err}");
         }
         assert!(!e.home.join("review.toml").exists());
-        assert_eq!(fs::read(e.config("skills.lock")).unwrap(), lock);
+        assert_eq!(e.lock_bytes(), lock);
         assert_eq!(e.cached(), cached);
         assert!(body(&e.codex("alpha")).contains("working"));
         assert!(e.xcode(&["sync", "--locked"]).status.success());
