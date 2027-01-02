@@ -22,7 +22,7 @@ pub fn prepare(changelog: &str, tag: &str, date: &str) -> Result<(String, String
             let text = line.trim_end();
             if text == name || text.starts_with(&format!("{name} - ")) {
                 let mut end = offset;
-                for next in changelog[offset..].split_inclusive('\n') {
+                for next in changelog.get(offset..)?.split_inclusive('\n') {
                     if next.starts_with("## ") {
                         break;
                     }
@@ -37,7 +37,10 @@ pub fn prepare(changelog: &str, tag: &str, date: &str) -> Result<(String, String
     let (start, body, end) = existing
         .or_else(|| section("## [Unreleased]"))
         .context("CHANGELOG.md has neither a release entry nor [Unreleased]")?;
-    let notes = changelog[body..end].trim();
+    let notes = changelog
+        .get(body..end)
+        .context("invalid changelog slice")?
+        .trim();
     if !notes
         .lines()
         .any(|line| !line.trim().is_empty() && !line.starts_with('#'))
@@ -47,11 +50,9 @@ pub fn prepare(changelog: &str, tag: &str, date: &str) -> Result<(String, String
     let updated = if existing.is_some() {
         changelog.to_owned()
     } else {
-        format!(
-            "{}## [Unreleased]\n\n{heading} - {date}\n{}",
-            &changelog[..start],
-            &changelog[body..]
-        )
+        let prefix = changelog.get(..start).context("invalid changelog prefix")?;
+        let rest = changelog.get(body..).context("invalid changelog body")?;
+        format!("{prefix}## [Unreleased]\n\n{heading} - {date}\n{rest}")
     };
     Ok((updated, format!("{notes}\n")))
 }
@@ -67,15 +68,15 @@ pub fn check_version(tag: &str, package: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // Also included by the CLI integration tests.
+#[allow(dead_code, reason = "also included by CLI integration tests")]
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 3 {
+    let [_, tag, date] = args.as_slice() else {
         bail!("usage: prepare_release <tag> <YYYY-MM-DD>");
-    }
-    check_version(&args[1], env!("CARGO_PKG_VERSION"))?;
+    };
+    check_version(tag, env!("CARGO_PKG_VERSION"))?;
     let original = std::fs::read_to_string("CHANGELOG.md").context("reading CHANGELOG.md")?;
-    let (updated, notes) = prepare(&original, &args[1], &args[2])?;
+    let (updated, notes) = prepare(&original, tag, date)?;
     // These are disposable workflow checkout files; never write user config.
     std::fs::write("release-notes.md", notes).context("writing release-notes.md")?;
     if updated != original {

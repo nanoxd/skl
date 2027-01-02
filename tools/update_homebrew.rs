@@ -1,6 +1,7 @@
+use std::path::Path;
+
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::path::Path;
 
 const TARGETS: [&str; 4] = [
     "aarch64-apple-darwin",
@@ -42,21 +43,20 @@ pub fn update(formula: &str, tag: &str, dist: &Path) -> Result<String> {
     for target in TARGETS {
         let archive = format!("skl-{target}.tar.gz");
         let suffix = format!("/{archive}\"");
+        let prefix = format!("url \"{BASE}");
         let matches: Vec<_> = lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| {
-                line.trim_start().starts_with(&format!("url \"{BASE}")) && line.ends_with(&suffix)
-            })
+            .filter(|(_, line)| line.trim_start().starts_with(&prefix) && line.ends_with(&suffix))
             .collect();
-        ensure!(matches.len() == 1, "expected one formula URL for {target}");
-        let (index, line) = matches[0];
+        let &[(index, line)] = matches.as_slice() else {
+            bail!("expected one formula URL for {target}");
+        };
         let old_tag = line
             .trim()
-            .strip_prefix(&format!("url \"{BASE}"))
-            .unwrap()
-            .strip_suffix(&suffix)
-            .unwrap();
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(&suffix))
+            .with_context(|| format!("malformed formula URL for {target}"))?;
         let old = version(old_tag)?;
         if let Some(current) = current {
             ensure!(old == current, "formula has inconsistent release versions");
@@ -69,16 +69,16 @@ pub fn update(formula: &str, tag: &str, dist: &Path) -> Result<String> {
         );
         replacements.push((index, archive));
     }
-    if next < current.unwrap() {
+    if current.is_some_and(|c| next < c) {
         return Ok(formula.to_owned());
     }
     for (index, archive) in replacements {
         let path = dist.join(&archive);
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let hash = Sha256::digest(&bytes)
+        let hash: String = Sha256::digest(&bytes)
             .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let sidecar = dist.join(format!("{archive}.sha256"));
         let checksum = std::fs::read_to_string(&sidecar)
             .with_context(|| format!("reading {}", sidecar.display()))?;
@@ -87,24 +87,25 @@ pub fn update(formula: &str, tag: &str, dist: &Path) -> Result<String> {
             fields == [hash.as_str(), archive.as_str()],
             "checksum mismatch for {archive}"
         );
-        let indent = &lines[index][..lines[index].len() - lines[index].trim_start().len()];
-        let url = format!("{indent}url \"{BASE}{tag}/{archive}\"");
-        let sha = format!("{indent}sha256 \"{hash}\"");
-        lines[index] = url;
-        lines[index + 1] = sha;
+        let [url, sha, ..] = lines.get_mut(index..).context("missing URL")? else {
+            bail!("missing formula checksum");
+        };
+        let indent = url.strip_suffix(url.trim_start()).unwrap_or_default();
+        *sha = format!("{indent}sha256 \"{hash}\"");
+        *url = format!("{indent}url \"{BASE}{tag}/{archive}\"");
     }
     Ok(format!("{}\n", lines.join("\n")))
 }
 
-#[allow(dead_code)] // Also included by the CLI integration tests.
+#[allow(dead_code, reason = "also included by CLI integration tests")]
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 3 {
+    let [_, tag, dist] = args.as_slice() else {
         bail!("usage: update_homebrew <tag> <artifact-directory>");
-    }
+    };
     let path = Path::new("Formula/skl.rb");
     let original = std::fs::read_to_string(path).context("reading Formula/skl.rb")?;
-    let updated = update(&original, &args[1], Path::new(&args[2]))?;
+    let updated = update(&original, tag, Path::new(dist))?;
     if updated != original {
         // A disposable workflow checkout, never user configuration.
         std::fs::write(path, updated).context("writing Formula/skl.rb")?;
