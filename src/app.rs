@@ -2,18 +2,18 @@
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{
-    export::Snapshot,
-    lock::{CommandSkill, Provenance},
-    manifest::CommandOrigin,
-    paths::Paths,
-};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::export::Snapshot;
+use crate::lock::{CommandSkill, Provenance};
+use crate::manifest::CommandOrigin;
+use crate::paths::Paths;
 
 const PIPE_LIMIT: usize = 8 * 1024 * 1024;
 const TREE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -35,7 +35,6 @@ fn search_path() -> std::ffi::OsString {
 }
 
 pub fn executable(name: &str) -> Result<Option<PathBuf>> {
-    use std::os::unix::fs::PermissionsExt;
     let candidates = if Path::new(name).is_absolute() {
         vec![PathBuf::from(name)]
     } else {
@@ -68,7 +67,7 @@ pub struct TimedOut {
 }
 
 impl std::fmt::Display for TimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "command timed out after {}s", self.seconds)?;
         if !self.stderr.is_empty() {
             write!(f, ": {}", self.stderr)?;
@@ -83,8 +82,10 @@ struct Process(std::process::Child);
 impl Drop for Process {
     fn drop(&mut self) {
         // Children inherit this dedicated group; also close descendant-held pipes.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+        if let Ok(pid) = i32::try_from(self.0.id()) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
         let _ = self.0.wait();
     }
@@ -105,13 +106,14 @@ fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
         match pipe.read(&mut buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
-                if bytes.len() + n > PIPE_LIMIT {
-                    bail!("command output exceeds 8 MiB");
-                }
-                bytes.extend_from_slice(&buf[..n]);
+                ensure!(
+                    bytes.len() + n <= PIPE_LIMIT,
+                    "command output exceeds 8 MiB"
+                );
+                bytes.extend_from_slice(buf.get(..n).context("invalid pipe read length")?);
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -142,9 +144,7 @@ fn tree_limit(root: &Path, scan: Scan) -> Result<()> {
         depth: usize,
         scan: Scan,
     ) -> Result<()> {
-        if depth > 64 {
-            bail!("command export is too deeply nested");
-        }
+        ensure!(depth <= 64, "command export is too deeply nested");
         let Some(entries) = scan
             .inspect(fs::read_dir(dir))
             .with_context(|| format!("reading command export {}", dir.display()))?
@@ -175,8 +175,7 @@ fn tree_limit(root: &Path, scan: Scan) -> Result<()> {
         }
         Ok(())
     }
-    visit(root, &mut 0, &mut 0, 0, scan)?;
-    Ok(())
+    visit(root, &mut 0, &mut 0, 0, scan)
 }
 
 fn run(
@@ -187,8 +186,11 @@ fn run(
     timeout: u64,
     environment: &[&str],
 ) -> Result<Vec<u8>> {
+    let (name, args) = argv
+        .split_first()
+        .context("command requires an executable")?;
     let mut command = Command::new(program);
-    for arg in &argv[1..] {
+    for arg in args {
         if arg == "{output}" {
             command.arg(dest);
         } else {
@@ -213,10 +215,18 @@ fn run(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .with_context(|| format!("running {}", argv[0]))?;
+        .with_context(|| format!("running {name}"))?;
     let mut process = Process(child);
-    let mut stdout = process.0.stdout.take().unwrap();
-    let mut stderr = process.0.stderr.take().unwrap();
+    let mut stdout = process
+        .0
+        .stdout
+        .take()
+        .context("child stdout was not piped")?;
+    let mut stderr = process
+        .0
+        .stderr
+        .take()
+        .context("child stderr was not piped")?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
     let mut output = Vec::new();
@@ -256,7 +266,10 @@ fn run(
 
 /// A missing executable is distinct from a failed probe.
 pub fn probe(argv: &[String], environment: &[&str]) -> Result<Option<String>> {
-    let Some(program) = executable(&argv[0])? else {
+    let first = argv
+        .first()
+        .context("probe command requires an executable")?;
+    let Some(program) = executable(first)? else {
         return Ok(None);
     };
     let stage = tempfile::tempdir()?;
@@ -273,8 +286,8 @@ pub fn probe(argv: &[String], environment: &[&str]) -> Result<Option<String>> {
 
 /// Runs an export command that writes into `dest`, within `cwd`'s limits.
 pub fn export(origin: &CommandOrigin, cwd: &Path, dest: &Path, environment: &[&str]) -> Result<()> {
-    let program = executable(&origin.command[0])?
-        .with_context(|| format!("{} is unavailable", origin.command[0]))?;
+    let name = origin.program()?;
+    let program = executable(name)?.with_context(|| format!("{name} is unavailable"))?;
     run(
         &origin.command,
         &program,
@@ -291,7 +304,10 @@ pub fn version(origin: &CommandOrigin, environment: &[&str]) -> Result<String> {
     let Some(argv) = &origin.version_command else {
         return Ok(String::new());
     };
-    let program = executable(&argv[0])?.context("version-command executable is unavailable")?;
+    let first = argv
+        .first()
+        .context("version-command requires an executable")?;
+    let program = executable(first)?.context("version-command executable is unavailable")?;
     let probe = tempfile::tempdir()?;
     Ok(String::from_utf8(run(
         argv,
@@ -308,7 +324,7 @@ pub fn version(origin: &CommandOrigin, environment: &[&str]) -> Result<String> {
 /// None means the producer is not installed. All execution/validation failures
 /// are errors, including a missing optional version probe.
 pub fn import(origin: &CommandOrigin) -> Result<Option<(CommandSkill, Snapshot)>> {
-    let Some(program) = executable(&origin.command[0])? else {
+    let Some(program) = executable(origin.program()?)? else {
         return Ok(None);
     };
     let stage = tempfile::tempdir()?;
@@ -354,31 +370,36 @@ pub fn import(origin: &CommandOrigin) -> Result<Option<(CommandSkill, Snapshot)>
     )))
 }
 
-#[test]
-fn only_live_scans_tolerate_disappearing_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let scratch = dir.path().join("scratch");
-    fs::create_dir(&scratch).unwrap();
-    let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
-    fs::remove_dir(&scratch).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Reproduce both metadata lookup and descent after enumeration.
-    let metadata = || fs::symlink_metadata(entry.path());
-    assert!(Scan::Live.inspect(metadata()).unwrap().is_none());
-    assert_eq!(
-        Scan::Final.inspect(metadata()).unwrap_err().kind(),
-        ErrorKind::NotFound
-    );
-    tree_limit(&scratch, Scan::Live).unwrap();
-    let error = tree_limit(&scratch, Scan::Final).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<std::io::Error>().unwrap().kind(),
-        ErrorKind::NotFound
-    );
+    #[test]
+    fn only_live_scans_tolerate_disappearing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        fs::remove_dir(&scratch).unwrap();
 
-    let denied = std::io::Error::from(ErrorKind::PermissionDenied);
-    assert_eq!(
-        Scan::Live.inspect::<()>(Err(denied)).unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+        // Reproduce both metadata lookup and descent after enumeration.
+        let metadata = || fs::symlink_metadata(entry.path());
+        assert!(Scan::Live.inspect(metadata()).unwrap().is_none());
+        assert_eq!(
+            Scan::Final.inspect(metadata()).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        tree_limit(&scratch, Scan::Live).unwrap();
+        let error = tree_limit(&scratch, Scan::Final).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(
+            Scan::Live.inspect::<()>(Err(denied)).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
 }

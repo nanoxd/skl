@@ -1,20 +1,19 @@
 //! Saved plans are review artifacts, not signatures. Treat them as trusted input.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::{
-    git::Git,
-    lock::Lock,
-    manifest::{self, Origin},
-    paths::Paths,
-    profile::Active,
+use crate::git::Git;
+use crate::lock::Lock;
+use crate::manifest::{self, Manifest, Origin};
+use crate::paths::{
+    Paths, hex_sha256, is_hex, is_valid_subdir, read_optional, resolve_ancestors, tree_spec,
 };
+use crate::profile::Active;
 
 /// Reviewed app content keyed by skill name.
 pub type Snapshots = BTreeMap<String, crate::export::Snapshot>;
@@ -23,16 +22,7 @@ pub type Snapshots = BTreeMap<String, crate::export::Snapshot>;
 const PLAN: u32 = 4;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// A folder at a commit, as git names its tree.
-fn tree(commit: &str, dir: &str) -> String {
-    if dir.is_empty() {
-        commit.to_owned()
-    } else {
-        format!("{commit}:{dir}")
-    }
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
     manifest: Option<String>,
@@ -46,43 +36,25 @@ pub struct Context {
     local_paths: BTreeMap<String, PathBuf>,
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-fn absolute(path: &Path) -> Result<PathBuf> {
-    // Resolve existing ancestors too, including aliases to currently absent paths.
-    if let Ok(real) = path.canonicalize() {
-        return Ok(real);
-    }
-    let path = std::path::absolute(path)?;
-    let parent = path.parent().context("path has no parent")?;
-    Ok(absolute(parent)?.join(path.file_name().context("path has no filename")?))
-}
-
 impl Context {
     pub fn read(paths: &Paths, active: &Active) -> Result<Self> {
         let mut profiles = active.names.clone();
         profiles.sort();
         let parsed = manifest::load(paths)?;
+        let read = |path: PathBuf| {
+            read_optional(&path).with_context(|| format!("reading {}", path.display()))
+        };
+        let dirs = |targets: &manifest::Targets| {
+            targets
+                .agents
+                .iter()
+                .map(|a| resolve_ancestors(&a.dir))
+                .collect::<Result<Vec<_>>>()
+        };
         let mut destinations = BTreeMap::new();
         let mut local_paths = BTreeMap::new();
-        let skills = parsed.skills;
         for (alias, group) in &parsed.repositories {
-            let skill = group.skill(alias, &parsed.agents, paths)?;
-            destinations.insert(
-                format!("source:{alias}"),
-                skill
-                    .targets
-                    .agents
-                    .iter()
-                    .map(|a| absolute(&a.dir))
-                    .collect::<Result<Vec<_>>>()?,
-            );
+            destinations.insert(format!("source:{alias}"), dirs(&group.targets)?);
         }
         for (alias, app) in &parsed.apps {
             let mut dirs = Vec::new();
@@ -92,35 +64,27 @@ impl Context {
                 .chain([&app.defaults])
                 .flat_map(|t| &t.agents)
             {
-                let dir = absolute(&agent.dir)?;
+                let dir = resolve_ancestors(&agent.dir)?;
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
             }
             destinations.insert(format!("source:{alias}"), dirs);
         }
-        for skill in skills {
-            destinations.insert(
-                format!("skill:{}", skill.name),
-                skill
-                    .targets
-                    .agents
-                    .iter()
-                    .map(|a| absolute(&a.dir))
-                    .collect::<Result<Vec<_>>>()?,
-            );
+        for skill in parsed.skills {
+            destinations.insert(format!("skill:{}", skill.name), dirs(&skill.targets)?);
             if let Origin::Local(dir) | Origin::OptionalLocal(dir) = skill.origin {
-                local_paths.insert(skill.name, absolute(&dir)?);
+                local_paths.insert(skill.name, resolve_ancestors(&dir)?);
             }
         }
         Ok(Self {
             destinations,
             local_paths,
-            manifest: read_optional(&paths.manifest())?,
-            lock: read_optional(&paths.lock())?,
-            home: absolute(&paths.home)?,
-            config: absolute(&paths.config)?,
-            data: absolute(&paths.data)?,
+            manifest: read(paths.manifest())?,
+            lock: read(paths.lock())?,
+            home: resolve_ancestors(&paths.home)?,
+            config: resolve_ancestors(&paths.config)?,
+            data: resolve_ancestors(&paths.data)?,
             profiles,
             os: std::env::consts::OS.into(),
         })
@@ -143,6 +107,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    fn version_for(target: &Lock) -> u32 {
+        if target.plugins.is_empty() { 3 } else { PLAN }
+    }
+
     fn checksum(&self) -> Result<String> {
         #[derive(Serialize)]
         struct Payload<'a> {
@@ -170,10 +138,7 @@ impl Plan {
             changes,
             app_snapshots,
         };
-        Ok(Sha256::digest(toml::to_string(&payload)?.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        Ok(hex_sha256(toml::to_string(&payload)?.as_bytes()))
     }
 
     pub fn load(file: &Path, paths: &Paths, active: &Active) -> Result<Self> {
@@ -183,13 +148,7 @@ impl Plan {
         )
         .with_context(|| format!("invalid update plan {}", paths.tilde(file)))?;
         // Version 4 plans carry plugins, which an older skl would drop.
-        if plan.version
-            != if plan.target.plugins.is_empty() {
-                3
-            } else {
-                PLAN
-            }
-        {
+        if plan.version != Self::version_for(&plan.target) {
             bail!("unsupported update plan version {}", plan.version);
         }
         if plan.context != Context::read(paths, active)? {
@@ -202,183 +161,12 @@ impl Plan {
         }
         let mut manifest = manifest::load(paths)?;
         let old = Lock::load(&paths.lock())?;
-        for (alias, group) in &manifest.repositories {
-            let coverage = plan.target.repositories.get(alias);
-            let enabled = group.skill(alias, &manifest.agents, paths)?.enabled(active);
-            if !enabled {
-                if coverage != old.repositories.get(alias) {
-                    bail!("plan changes inactive source `{alias}`");
-                }
-            } else {
-                let coverage = coverage.context("plan missing wildcard coverage")?;
-                if !crate::repositories::matches(group, coverage, &manifest.agents, paths)? {
-                    bail!("plan wildcard source mismatch");
-                }
-            }
-        }
-        for (alias, app) in &manifest.apps {
-            let coverage = plan.target.repositories.get(alias);
-            if !app.enabled(active) {
-                if coverage != old.repositories.get(alias) {
-                    bail!("plan changes inactive source `{alias}`");
-                }
-            } else if coverage.is_some_and(|c| {
-                // An unrelated update keeps coverage from an earlier command.
-                (app.skills.is_some() || c.producer.as_ref() != Some(&app.producer))
-                    && Some(c) != old.repositories.get(alias)
-            }) {
-                bail!("plan wildcard source mismatch");
-            }
-        }
-        if plan.target.repositories.keys().any(|alias| {
-            !manifest.repositories.contains_key(alias) && !manifest.apps.contains_key(alias)
-        }) {
-            bail!("unexpected source in plan");
-        }
-        for coverage in plan.target.repositories.values() {
-            for (name, subdir) in &coverage.members {
-                manifest::validate_name(name)?;
-                if subdir.starts_with('/')
-                    || (!subdir.is_empty()
-                        && subdir
-                            .split('/')
-                            .any(|part| matches!(part, "" | "." | "..")))
-                {
-                    bail!("invalid repository directory for `{name}` in update plan");
-                }
-            }
-        }
+        validate_plan_sources(&plan, &manifest, &old, active)?;
         crate::repositories::append(paths, &mut manifest, &plan.target.repositories)?;
-        // Plans never run single-skill commands, so those entries must not change.
-        for (name, entry) in old.commands.iter().chain(&plan.target.commands) {
-            if entry.repository.is_none()
-                && plan.target.commands.get(name) != old.commands.get(name)
-            {
-                bail!("plan changes command import `{name}`");
-            }
-        }
-        for (name, entry) in &old.commands {
-            if let Some(alias) = &entry.repository
-                && manifest
-                    .apps
-                    .get(alias)
-                    .is_some_and(|app| !app.enabled(active))
-                && plan.target.commands.get(name) != Some(entry)
-            {
-                bail!("plan changes inactive source `{alias}`");
-            }
-        }
-        for (name, entry) in &plan.target.commands {
-            let Some(alias) = &entry.repository else {
-                continue;
-            };
-            manifest::validate_name(name)?;
-            let app = manifest
-                .apps
-                .get(alias)
-                .context("unexpected app source in plan")?;
-            let kept = old.commands.get(name) == Some(entry);
-            if app.enabled(active)
-                && (!app.selects(name) || (entry.producer != app.producer && !kept))
-            {
-                bail!("unexpected app skill in plan");
-            }
-            if let Some(snapshot) = plan.app_snapshots.get(name) {
-                snapshot.verify(&entry.snapshot)?;
-            } else if old.commands.get(name) != Some(entry) {
-                bail!("plan missing app snapshot for `{name}`");
-            }
-        }
-        if plan.app_snapshots.keys().any(|name| {
-            !plan
-                .target
-                .commands
-                .get(name)
-                .is_some_and(|e| e.repository.is_some())
-        }) {
-            bail!("unexpected app snapshot in plan");
-        }
-
-        // Moving app snapshots into `[commands]` upgrades older locks, and plugins
-        // need version 4.
-        let version = if plan.target.plugins.is_empty() {
-            [old.version, crate::lock::VERSION].contains(&plan.target.version)
-                && plan.target.version != crate::lock::PLUGINS
-        } else {
-            plan.target.version == crate::lock::PLUGINS
-        };
-        if !version {
-            bail!("invalid update plan lock metadata");
-        }
-        let mut plugins = BTreeMap::new();
-        for plugin in &manifest.plugins {
-            let previous = old.plugins.get(&plugin.name);
-            if !plugin.enabled(active) {
-                if let Some(entry) = previous {
-                    plugins.insert(plugin.name.clone(), entry.clone());
-                }
-                continue;
-            }
-            let entry = plan
-                .target
-                .plugins
-                .get(&plugin.name)
-                .with_context(|| format!("update plan is missing plugin `{}`", plugin.name))?;
-            if !entry.matches(plugin)
-                || ![40, 64].contains(&entry.commit.len())
-                || !entry.commit.bytes().all(|b| b.is_ascii_hexdigit())
-                || entry.subdirs.values().any(|dir| {
-                    dir.starts_with('/')
-                        || (!dir.is_empty()
-                            && dir.split('/').any(|part| matches!(part, "" | "." | "..")))
-                })
-            {
-                bail!("invalid update plan entry for plugin `{}`", plugin.name);
-            }
-            let selected = plan.names.is_empty() || plan.names.contains(&plugin.name);
-            if !selected && previous.is_some_and(|e| e.matches(plugin) && e != entry) {
-                bail!("update plan changes unselected plugin `{}`", plugin.name);
-            }
-            plugins.insert(plugin.name.clone(), entry.clone());
-        }
-        if plugins != plan.target.plugins {
-            bail!("update plan has unexpected or changed inactive plugins");
-        }
-        let mut expected = BTreeMap::new();
-        for skill in &manifest.skills {
-            if !skill.enabled(active) {
-                if let Some(entry) = old.skills.get(&skill.name) {
-                    expected.insert(skill.name.clone(), entry.clone());
-                }
-                continue;
-            }
-            if let Origin::Git(origin) = &skill.origin {
-                let entry = plan
-                    .target
-                    .skills
-                    .get(&skill.name)
-                    .with_context(|| format!("update plan is missing `{}`", skill.name))?;
-                if !entry.matches(origin)
-                    || ![40, 64].contains(&entry.commit.len())
-                    || !entry.commit.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    bail!("invalid update plan entry for `{}`", skill.name);
-                }
-                let selected = plan.names.is_empty() || plan.names.contains(&skill.name);
-                if !selected
-                    && old
-                        .skills
-                        .get(&skill.name)
-                        .is_some_and(|e| e.matches(origin) && e != entry)
-                {
-                    bail!("update plan changes unselected skill `{}`", skill.name);
-                }
-                expected.insert(skill.name.clone(), entry.clone());
-            }
-        }
-        if expected != plan.target.skills {
-            bail!("update plan has unexpected or changed inactive skills");
-        }
+        validate_plan_commands(&plan, &manifest, &old, active)?;
+        validate_plan_version(&plan, &old)?;
+        validate_plan_plugins(&plan, &manifest, &old, active)?;
+        validate_plan_skills(&plan, &manifest, &old, active)?;
         Ok(plan)
     }
 
@@ -395,116 +183,14 @@ impl Plan {
         if context != Context::read(paths, active)? {
             bail!("manifest or lock changed while planning; generate a new plan");
         }
-        let manifest = manifest::load(paths)?;
-        let output = absolute(file)?;
-        let mut protected = vec![absolute(&paths.config)?, absolute(&paths.data)?];
-        protected.extend(context.destinations.values().flatten().cloned());
-        for skill in &manifest.skills {
-            protected.extend(
-                skill
-                    .targets
-                    .agents
-                    .iter()
-                    .map(|a| absolute(&a.dir))
-                    .collect::<Result<Vec<_>>>()?,
-            );
-            if let Origin::Local(dir) | Origin::OptionalLocal(dir) = &skill.origin {
-                protected.push(absolute(dir)?);
-            }
-        }
-        if protected.iter().any(|dir| output.starts_with(dir)) {
-            bail!("save update plans outside skl config, data, agent and local skill directories");
-        }
+        let output = validate_plan_output_path(file, &context)?;
         let old = Lock::load(&paths.lock())?;
         let mut changes = BTreeMap::new();
-        for (name, entry) in &target.skills {
-            if old.skills.get(name) == Some(entry) {
-                continue;
-            }
-            let url = manifest::source_url(&entry.source)?;
-            let repo = git.ensure_commit(&url, &entry.commit)?;
-            let patch =
-                if let Some(previous) = old.skills.get(name).filter(|p| p.source == entry.source) {
-                    crate::sync::describe_change(git, previous, entry, &url, true)?
-                } else {
-                    git.diff(&repo, EMPTY_TREE, &tree(&entry.commit, &entry.subdir), true)?
-                };
-            changes.insert(name.clone(), patch);
-        }
-        for (name, snapshot) in &app_snapshots {
-            let entry = &target.commands[name];
-            snapshot.verify(&entry.snapshot)?;
-            let previous = crate::export::member(&old, name);
-            if let Some(previous) = previous {
-                crate::export::Snapshot::capture(&crate::export::stored(paths, name, previous))?
-                    .verify(&previous.snapshot)?;
-            }
-            if previous != Some(entry) {
-                let previous = previous.map(|e| crate::export::stored(paths, name, e));
-                changes.insert(
-                    format!("app:{name}"),
-                    snapshot.review(match &previous {
-                        Some(dir) if !dir.join("SKILL.md").is_file() => bail!("previous app content for `{name}` is unavailable; cannot review its changes"),
-                        value => value.as_deref(),
-                    }, false)?,
-                );
-            }
-        }
-        for (name, entry) in &old.commands {
-            if entry.repository.is_some() && !target.commands.contains_key(name) {
-                let previous = crate::export::stored(paths, name, entry);
-                let snapshot = crate::export::Snapshot::capture(&previous)?;
-                snapshot.verify(&entry.snapshot)?;
-                changes.insert(format!("removed:app:{name}"), snapshot.review(None, true)?);
-            }
-        }
-        for (name, entry) in &old.skills {
-            if !target.skills.contains_key(name) {
-                let url = manifest::source_url(&entry.source)?;
-                let repo = git.ensure_commit(&url, &entry.commit)?;
-                changes.insert(
-                    format!("removed:{name}"),
-                    git.diff(&repo, &tree(&entry.commit, &entry.subdir), EMPTY_TREE, true)?,
-                );
-            }
-        }
-        for (name, entry) in &target.plugins {
-            let previous = old.plugins.get(name);
-            if previous == Some(entry) {
-                continue;
-            }
-            let url = manifest::source_url(&entry.source)?;
-            let repo = git.ensure_commit(&url, &entry.commit)?;
-            let mut seen = std::collections::BTreeSet::new();
-            let mut patches = Vec::new();
-            for dir in entry.subdirs.values().filter(|d| seen.insert(*d)) {
-                let from = match previous.filter(|p| p.source == entry.source) {
-                    Some(p) => {
-                        git.ensure_commit(&url, &p.commit)?;
-                        // Compare with the same folder when the previous commit had it.
-                        let old_dir = p.subdirs.values().find(|d| *d == dir).unwrap_or(dir);
-                        tree(&p.commit, old_dir)
-                    }
-                    None => EMPTY_TREE.to_owned(),
-                };
-                patches.push(git.diff(&repo, &from, &tree(&entry.commit, dir), true)?);
-            }
-            changes.insert(format!("plugin:{name}"), patches.join("\n"));
-        }
-        for (name, entry) in &old.plugins {
-            if !target.plugins.contains_key(name) {
-                let url = manifest::source_url(&entry.source)?;
-                let repo = git.ensure_commit(&url, &entry.commit)?;
-                let mut seen = std::collections::BTreeSet::new();
-                let mut patches = Vec::new();
-                for dir in entry.subdirs.values().filter(|d| seen.insert(*d)) {
-                    patches.push(git.diff(&repo, &tree(&entry.commit, dir), EMPTY_TREE, true)?);
-                }
-                changes.insert(format!("removed:plugin:{name}"), patches.join("\n"));
-            }
-        }
+        collect_skill_patches(&old, &target, git, &mut changes)?;
+        collect_app_patches(paths, &old, &target, &app_snapshots, &mut changes)?;
+        collect_plugin_patches(&old, &target, git, &mut changes)?;
         let mut plan = Self {
-            version: if target.plugins.is_empty() { 3 } else { PLAN },
+            version: Self::version_for(&target),
             context,
             names,
             target,
@@ -526,4 +212,346 @@ impl Plan {
         })?;
         Ok(())
     }
+}
+
+fn valid_commit_hash(commit: &str) -> bool {
+    is_hex(commit, 40) || is_hex(commit, 64)
+}
+
+fn validate_plan_sources(
+    plan: &Plan,
+    manifest: &Manifest,
+    old: &Lock,
+    active: &Active,
+) -> Result<()> {
+    for (alias, group) in &manifest.repositories {
+        let coverage = plan.target.repositories.get(alias);
+        if !group.enabled(active) {
+            if coverage != old.repositories.get(alias) {
+                bail!("plan changes inactive source `{alias}`");
+            }
+        } else {
+            let coverage = coverage.context("plan missing wildcard coverage")?;
+            ensure!(
+                group.matches_coverage(coverage),
+                "plan wildcard source mismatch"
+            );
+        }
+    }
+    for (alias, app) in &manifest.apps {
+        let coverage = plan.target.repositories.get(alias);
+        if !app.enabled(active) {
+            if coverage != old.repositories.get(alias) {
+                bail!("plan changes inactive source `{alias}`");
+            }
+        } else if coverage.is_some_and(|c| {
+            // An unrelated update keeps coverage from an earlier command.
+            (app.skills.is_some() || c.producer.as_ref() != Some(&app.producer))
+                && Some(c) != old.repositories.get(alias)
+        }) {
+            bail!("plan wildcard source mismatch");
+        }
+    }
+    if plan.target.repositories.keys().any(|alias| {
+        !manifest.repositories.contains_key(alias) && !manifest.apps.contains_key(alias)
+    }) {
+        bail!("unexpected source in plan");
+    }
+    for coverage in plan.target.repositories.values() {
+        for (name, subdir) in &coverage.members {
+            manifest::validate_name(name)?;
+            if !is_valid_subdir(subdir) {
+                bail!("invalid repository directory for `{name}` in update plan");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan_commands(
+    plan: &Plan,
+    manifest: &Manifest,
+    old: &Lock,
+    active: &Active,
+) -> Result<()> {
+    // Plans never run single-skill commands, so those entries must not change.
+    for (name, entry) in old.commands.iter().chain(&plan.target.commands) {
+        if entry.repository.is_none() && plan.target.commands.get(name) != old.commands.get(name) {
+            bail!("plan changes command import `{name}`");
+        }
+    }
+    for (name, entry) in &old.commands {
+        if let Some(alias) = &entry.repository
+            && manifest
+                .apps
+                .get(alias)
+                .is_some_and(|app| !app.enabled(active))
+            && plan.target.commands.get(name) != Some(entry)
+        {
+            bail!("plan changes inactive source `{alias}`");
+        }
+    }
+    for (name, entry) in &plan.target.commands {
+        let Some(alias) = &entry.repository else {
+            continue;
+        };
+        manifest::validate_name(name)?;
+        let app = manifest
+            .apps
+            .get(alias)
+            .context("unexpected app source in plan")?;
+        let kept = old.commands.get(name) == Some(entry);
+        if app.enabled(active) && (!app.selects(name) || (entry.producer != app.producer && !kept))
+        {
+            bail!("unexpected app skill in plan");
+        }
+        if let Some(snapshot) = plan.app_snapshots.get(name) {
+            snapshot.verify(&entry.snapshot)?;
+        } else if !kept {
+            bail!("plan missing app snapshot for `{name}`");
+        }
+    }
+    if plan.app_snapshots.keys().any(|name| {
+        !plan
+            .target
+            .commands
+            .get(name)
+            .is_some_and(|e| e.repository.is_some())
+    }) {
+        bail!("unexpected app snapshot in plan");
+    }
+    Ok(())
+}
+
+fn validate_plan_version(plan: &Plan, old: &Lock) -> Result<()> {
+    let valid = if plan.target.plugins.is_empty() {
+        [old.version, crate::lock::VERSION].contains(&plan.target.version)
+            && plan.target.version != crate::lock::PLUGINS
+    } else {
+        plan.target.version == crate::lock::PLUGINS
+    };
+    ensure!(valid, "invalid update plan lock metadata");
+    Ok(())
+}
+
+fn validate_plan_plugins(
+    plan: &Plan,
+    manifest: &Manifest,
+    old: &Lock,
+    active: &Active,
+) -> Result<()> {
+    let mut plugins = BTreeMap::new();
+    for plugin in &manifest.plugins {
+        let previous = old.plugins.get(&plugin.name);
+        if !plugin.enabled(active) {
+            if let Some(entry) = previous {
+                plugins.insert(plugin.name.clone(), entry.clone());
+            }
+            continue;
+        }
+        let entry = plan
+            .target
+            .plugins
+            .get(&plugin.name)
+            .with_context(|| format!("update plan is missing plugin `{}`", plugin.name))?;
+        if !entry.matches(plugin)
+            || !valid_commit_hash(&entry.commit)
+            || entry.subdirs.values().any(|dir| !is_valid_subdir(dir))
+        {
+            bail!("invalid update plan entry for plugin `{}`", plugin.name);
+        }
+        let selected = plan.names.is_empty() || plan.names.contains(&plugin.name);
+        if !selected && previous.is_some_and(|e| e.matches(plugin) && e != entry) {
+            bail!("update plan changes unselected plugin `{}`", plugin.name);
+        }
+        plugins.insert(plugin.name.clone(), entry.clone());
+    }
+    if plugins != plan.target.plugins {
+        bail!("update plan has unexpected or changed inactive plugins");
+    }
+    Ok(())
+}
+
+fn validate_plan_skills(
+    plan: &Plan,
+    manifest: &Manifest,
+    old: &Lock,
+    active: &Active,
+) -> Result<()> {
+    let mut expected = BTreeMap::new();
+    for skill in &manifest.skills {
+        if !skill.enabled(active) {
+            if let Some(entry) = old.skills.get(&skill.name) {
+                expected.insert(skill.name.clone(), entry.clone());
+            }
+            continue;
+        }
+        if let Origin::Git(origin) = &skill.origin {
+            let entry = plan
+                .target
+                .skills
+                .get(&skill.name)
+                .with_context(|| format!("update plan is missing `{}`", skill.name))?;
+            if !entry.matches(origin) || !valid_commit_hash(&entry.commit) {
+                bail!("invalid update plan entry for `{}`", skill.name);
+            }
+            let selected = plan.names.is_empty() || plan.names.contains(&skill.name);
+            if !selected
+                && old
+                    .skills
+                    .get(&skill.name)
+                    .is_some_and(|e| e.matches(origin) && e != entry)
+            {
+                bail!("update plan changes unselected skill `{}`", skill.name);
+            }
+            expected.insert(skill.name.clone(), entry.clone());
+        }
+    }
+    if expected != plan.target.skills {
+        bail!("update plan has unexpected or changed inactive skills");
+    }
+    Ok(())
+}
+
+fn validate_plan_output_path(file: &Path, context: &Context) -> Result<PathBuf> {
+    let output = resolve_ancestors(file)?;
+    // Context was just rechecked, including the canonical roots and every destination.
+    let protected = [&context.config, &context.data]
+        .into_iter()
+        .chain(context.destinations.values().flatten())
+        .chain(context.local_paths.values());
+    if protected.into_iter().any(|dir| output.starts_with(dir)) {
+        bail!("save update plans outside skl config, data, agent and local skill directories");
+    }
+    Ok(output)
+}
+
+fn collect_skill_patches(
+    old: &Lock,
+    target: &Lock,
+    git: &Git,
+    changes: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, entry) in &target.skills {
+        if old.skills.get(name) == Some(entry) {
+            continue;
+        }
+        let url = manifest::source_url(&entry.source)?;
+        let repo = git.ensure_commit(&url, &entry.commit)?;
+        let patch =
+            if let Some(previous) = old.skills.get(name).filter(|p| p.source == entry.source) {
+                crate::sync::describe_change(git, previous, entry, &url, true)?
+            } else {
+                git.diff(
+                    &repo,
+                    EMPTY_TREE,
+                    &tree_spec(&entry.commit, &entry.subdir),
+                    true,
+                )?
+            };
+        changes.insert(name.clone(), patch);
+    }
+    for (name, entry) in &old.skills {
+        if !target.skills.contains_key(name) {
+            let url = manifest::source_url(&entry.source)?;
+            let repo = git.ensure_commit(&url, &entry.commit)?;
+            changes.insert(
+                format!("removed:{name}"),
+                git.diff(
+                    &repo,
+                    &tree_spec(&entry.commit, &entry.subdir),
+                    EMPTY_TREE,
+                    true,
+                )?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_app_patches(
+    paths: &Paths,
+    old: &Lock,
+    target: &Lock,
+    app_snapshots: &Snapshots,
+    changes: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, snapshot) in app_snapshots {
+        let entry = target
+            .commands
+            .get(name)
+            .with_context(|| format!("missing target lock entry for app snapshot `{name}`"))?;
+        snapshot.verify(&entry.snapshot)?;
+        let previous = crate::export::member(old, name);
+        if let Some(previous) = previous {
+            crate::export::Snapshot::capture(&crate::export::stored(paths, name, previous))?
+                .verify(&previous.snapshot)?;
+        }
+        if previous != Some(entry) {
+            let previous_dir = previous.map(|e| crate::export::stored(paths, name, e));
+            let base = match &previous_dir {
+                Some(dir) if !dir.join("SKILL.md").is_file() => {
+                    bail!(
+                        "previous app content for `{name}` is unavailable; cannot review its changes"
+                    )
+                }
+                value => value.as_deref(),
+            };
+            changes.insert(format!("app:{name}"), snapshot.diff(base, false, true)?);
+        }
+    }
+    for (name, entry) in &old.commands {
+        if entry.repository.is_some() && !target.commands.contains_key(name) {
+            let previous = crate::export::stored(paths, name, entry);
+            let snapshot = crate::export::Snapshot::capture(&previous)?;
+            snapshot.verify(&entry.snapshot)?;
+            changes.insert(
+                format!("removed:app:{name}"),
+                snapshot.diff(None, true, true)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_plugin_patches(
+    old: &Lock,
+    target: &Lock,
+    git: &Git,
+    changes: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, entry) in &target.plugins {
+        let previous = old.plugins.get(name);
+        if previous == Some(entry) {
+            continue;
+        }
+        let url = manifest::source_url(&entry.source)?;
+        let repo = git.ensure_commit(&url, &entry.commit)?;
+        let mut seen = BTreeSet::new();
+        let mut patches = Vec::new();
+        for dir in entry.subdirs.values().filter(|d| seen.insert(*d)) {
+            let from = match previous.filter(|p| p.source == entry.source) {
+                Some(p) => {
+                    git.ensure_commit(&url, &p.commit)?;
+                    tree_spec(&p.commit, dir)
+                }
+                None => EMPTY_TREE.to_owned(),
+            };
+            patches.push(git.diff(&repo, &from, &tree_spec(&entry.commit, dir), true)?);
+        }
+        changes.insert(format!("plugin:{name}"), patches.join("\n"));
+    }
+    for (name, entry) in &old.plugins {
+        if !target.plugins.contains_key(name) {
+            let url = manifest::source_url(&entry.source)?;
+            let repo = git.ensure_commit(&url, &entry.commit)?;
+            let mut seen = BTreeSet::new();
+            let mut patches = Vec::new();
+            for dir in entry.subdirs.values().filter(|d| seen.insert(*d)) {
+                patches.push(git.diff(&repo, &tree_spec(&entry.commit, dir), EMPTY_TREE, true)?);
+            }
+            changes.insert(format!("removed:plugin:{name}"), patches.join("\n"));
+        }
+    }
+    Ok(())
 }

@@ -8,22 +8,23 @@ use toml::{Table, Value};
 use crate::agents::Agent;
 use crate::export::{App, Preset};
 use crate::git::Git;
-use crate::manifest::{self, Manifest, Origin, Skill, Targets};
+use crate::manifest::{self, GitOrigin, GitSource, Manifest, Origin, Skill, Targets};
 use crate::paths::Paths;
 
 /// The tables that declare sources. `[repositories]` is the name 0.2.0 published.
 pub const TABLES: [&str; 2] = ["sources", "repositories"];
 
 pub struct Repository {
-    alias: String,
-    defaults: Table,
+    pub alias: String,
+    pub repo: GitSource,
     /// The `subdir` that discovery and name lookups stay beneath.
-    scope: Option<String>,
+    pub scope: Option<String>,
+    pub targets: Targets,
     overrides: BTreeSet<String>,
     excluded: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     /// The Git source, or empty for an app source.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -35,20 +36,33 @@ pub struct Coverage {
     pub subdir: Option<String>,
     /// The command whose export an app source's coverage came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub producer: Option<crate::manifest::CommandOrigin>,
+    pub producer: Option<manifest::CommandOrigin>,
     /// Complete name-to-directory snapshot from the last successful discovery.
     pub members: BTreeMap<String, String>,
 }
 
 impl Repository {
-    pub fn skill(&self, name: &str, agents: &[Agent], paths: &Paths) -> Result<Skill> {
-        let mut skill =
-            manifest::parse_skill(name, Value::Table(self.defaults.clone()), agents, paths)?;
-        skill.group = Some(self.alias.clone());
-        if let Origin::Git(origin) = &mut skill.origin {
-            origin.scope = self.scope.clone();
+    pub fn enabled(&self, active: &crate::profile::Active) -> bool {
+        self.targets.enabled(active)
+    }
+
+    pub fn matches_coverage(&self, coverage: &Coverage) -> bool {
+        self.repo.source == coverage.source
+            && self.repo.git_ref == coverage.git_ref
+            && self.scope == coverage.subdir
+    }
+
+    pub fn member_skill(&self, name: &str, subdir: String) -> Skill {
+        Skill {
+            name: name.to_owned(),
+            origin: Origin::Git(GitOrigin {
+                repo: self.repo.clone(),
+                subdir: Some(subdir),
+                scope: self.scope.clone(),
+            }),
+            targets: self.targets.clone(),
+            group: Some(self.alias.clone()),
         }
-        Ok(skill)
     }
 }
 
@@ -61,7 +75,7 @@ pub struct Declaration {
     /// The directory a Git source's lookups stay beneath.
     pub subdir: Option<String>,
     /// The export command of an app source.
-    pub producer: Option<crate::manifest::CommandOrigin>,
+    pub producer: Option<manifest::CommandOrigin>,
     pub selection: Selection,
     /// The `agents`, `os` and `profiles` defaults as written.
     pub defaults: BTreeMap<String, BTreeSet<String>>,
@@ -123,8 +137,7 @@ pub fn declaration_mut<'a>(
 }
 
 /// The declared source a `[skills]` entry refers to: `source = "alias"`, the string
-/// form `"alias"`, or the older `repository = "alias"`. Git locations are never
-/// bare names, so a name can only mean an alias.
+/// form `"alias"`, or the older `repository = "alias"`.
 pub fn reference(entry: &toml_edit::Item) -> Option<&str> {
     fn alias(item: Option<&toml_edit::Item>) -> Option<&str> {
         item.and_then(toml_edit::Item::as_str)
@@ -136,8 +149,7 @@ pub fn reference(entry: &toml_edit::Item) -> Option<&str> {
     }
 }
 
-/// The export command an app source declares, as the manifest would parse it.
-fn producer(group: &dyn toml_edit::TableLike) -> Option<crate::manifest::CommandOrigin> {
+fn producer_from_edit(group: &dyn toml_edit::TableLike) -> Option<manifest::CommandOrigin> {
     let timeout = group
         .get("timeout")
         .and_then(toml_edit::Item::as_integer)
@@ -146,13 +158,14 @@ fn producer(group: &dyn toml_edit::TableLike) -> Option<crate::manifest::Command
         return Some(Preset::named(app).ok()?.producer(timeout));
     }
     let argv = |key: &str| -> Option<Vec<String>> {
-        let array = group.get(key)?.as_array()?;
-        array
+        group
+            .get(key)?
+            .as_array()?
             .iter()
             .map(|v| v.as_str().map(str::to_owned))
             .collect()
     };
-    Some(crate::manifest::CommandOrigin {
+    Some(manifest::CommandOrigin {
         command: argv("command")?,
         version_command: argv("version-command"),
         timeout: timeout.unwrap_or(30),
@@ -163,9 +176,8 @@ fn producer(group: &dyn toml_edit::TableLike) -> Option<crate::manifest::Command
 /// validation reports them.
 pub fn declarations(doc: &toml_edit::DocumentMut) -> Vec<Declaration> {
     let strings = |item: &toml_edit::Item| -> Option<Vec<String>> {
-        let array = item.as_array()?;
         Some(
-            array
+            item.as_array()?
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect(),
@@ -204,7 +216,7 @@ pub fn declarations(doc: &toml_edit::DocumentMut) -> Vec<Declaration> {
             let producer = if xcode {
                 Some(Preset::Xcode.producer(None))
             } else if source.is_none() {
-                Some(producer(group)?)
+                Some(producer_from_edit(group)?)
             } else {
                 None
             };
@@ -228,8 +240,7 @@ pub fn declarations(doc: &toml_edit::DocumentMut) -> Vec<Declaration> {
 }
 
 /// Whether two manifest sources name one repository. GitHub shorthand, HTTPS and
-/// SSH addresses are equivalent, ignoring case and a `.git` suffix. Elsewhere
-/// `repo` and `repo.git` can be different repositories, so sources must match.
+/// SSH addresses are equivalent, ignoring case and a `.git` suffix.
 pub fn same_repository(a: &str, b: &str) -> bool {
     let key = |source: &str| {
         let url = manifest::source_url(source).ok()?;
@@ -251,9 +262,7 @@ pub fn same_repository(a: &str, b: &str) -> bool {
 }
 
 /// Keeps a member's name in one place: its source's list while its entry only
-/// names the source, otherwise its own `[skills]` entry. A wildcard that already
-/// selects the name needs no entry, and any other bare reference takes the string
-/// form, `name = "alias"`.
+/// names the source, otherwise its own `[skills]` entry.
 pub fn settle(doc: &mut toml_edit::DocumentMut, name: &str, coverage: &BTreeMap<String, Coverage>) {
     let Some(entry) = doc.get("skills").and_then(|skills| skills.get(name)) else {
         return;
@@ -268,12 +277,7 @@ pub fn settle(doc: &mut toml_edit::DocumentMut, name: &str, coverage: &BTreeMap<
             && d.covers(name, coverage)
     });
     if reference_only && selected {
-        if let Some(skills) = doc
-            .get_mut("skills")
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            skills.remove(name);
-        }
+        remove_skill_entry(doc, name);
         return;
     }
     let Some(list) = declaration_mut(doc, &alias)
@@ -281,10 +285,10 @@ pub fn settle(doc: &mut toml_edit::DocumentMut, name: &str, coverage: &BTreeMap<
         .and_then(toml_edit::Item::as_array_mut)
     else {
         if reference_only
-            && let Some(entry) = doc
+            && let Some(value) = doc
                 .get_mut("skills")
                 .and_then(|skills| skills.get_mut(name))
-            && let Some(value) = entry.as_value_mut()
+                .and_then(toml_edit::Item::as_value_mut)
             && !value.is_str()
         {
             let decor = value.decor().clone();
@@ -300,6 +304,10 @@ pub fn settle(doc: &mut toml_edit::DocumentMut, name: &str, coverage: &BTreeMap<
     if !list.iter().any(|v| v.as_str() == Some(name)) {
         insert_name(list, name);
     }
+    remove_skill_entry(doc, name);
+}
+
+fn remove_skill_entry(doc: &mut toml_edit::DocumentMut, name: &str) {
     if let Some(skills) = doc
         .get_mut("skills")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -308,7 +316,6 @@ pub fn settle(doc: &mut toml_edit::DocumentMut, name: &str, coverage: &BTreeMap<
     }
 }
 
-/// The whitespace and comments before element `index`, or before `]` past the end.
 fn gap(array: &toml_edit::Array, index: usize) -> String {
     match array.get(index) {
         Some(value) => value.decor().prefix().and_then(|p| p.as_str()),
@@ -325,10 +332,10 @@ fn set_gap(array: &mut toml_edit::Array, index: usize, gap: String) {
     }
 }
 
-/// Inserts a name the way `cargo add` edits a dependency table: in order when the
-/// list is already sorted, otherwise last, laid out like its neighbours.
+/// Inserts a name in order when the list is already sorted, otherwise last,
+/// matching the surrounding whitespace and comments.
 pub fn insert_name(array: &mut toml_edit::Array, name: &str) {
-    let names: Vec<_> = array.iter().filter_map(|v| v.as_str()).collect();
+    let names: Vec<_> = array.iter().filter_map(toml_edit::Value::as_str).collect();
     let sorted = names.len() == array.len() && names.is_sorted();
     let index = if sorted {
         names.partition_point(|n| *n < name)
@@ -338,12 +345,10 @@ pub fn insert_name(array: &mut toml_edit::Array, name: &str) {
     let mut value = toml_edit::Value::from(name);
     let first = gap(array, 0);
     if let Some(at) = first.rfind('\n') {
-        // One name per line. The new line takes the rest of the line before it, such
-        // as a trailing comment, and the next name keeps the comments above it.
         let indent = if array.is_empty() {
             "  "
         } else {
-            &first[at + 1..]
+            first.get(at + 1..).unwrap_or("  ")
         };
         let next = gap(array, index);
         let prefix = match next.split_once('\n') {
@@ -376,7 +381,6 @@ pub fn remove_name(array: &mut toml_edit::Array, name: &str) -> bool {
         let gone = gap(array, index);
         array.remove(index);
         let next = gap(array, index);
-        // The removed gap starts with the rest of the previous line, which stays.
         let kept = match (gone.split_once('\n'), next.split_once('\n')) {
             (Some((line, _)), Some((_, above))) => format!("{line}\n{above}"),
             _ if index == 0 => gone,
@@ -397,11 +401,66 @@ pub fn remove_name(array: &mut toml_edit::Array, name: &str) -> bool {
 pub type Members = BTreeMap<String, (String, Option<String>)>;
 
 /// Wildcard Git sources, app sources, and the members of the other Git sources.
-pub type Declared = (BTreeMap<String, Repository>, BTreeMap<String, App>, Members);
+pub struct Declared {
+    pub groups: BTreeMap<String, Repository>,
+    pub apps: BTreeMap<String, App>,
+    pub skills: Table,
+    pub members: Members,
+}
+
+struct GitDeclaration {
+    group: Repository,
+    defaults: Table,
+    selection: Option<Vec<String>>,
+}
 
 /// Expand selected lists and alias references before normal skill validation.
 /// Wildcard groups are expanded later from discovery or lock coverage.
 pub fn parse(table: &mut Table, agents: &[Agent], paths: &Paths) -> Result<Declared> {
+    let declarations = collect_declarations(table)?;
+    let mut skills = match table.remove("skills") {
+        None => Table::new(),
+        Some(Value::Table(value)) => value,
+        Some(_) => bail!("`skills` must be a table"),
+    };
+    let mut groups = BTreeMap::new();
+    let mut apps = BTreeMap::new();
+    for (alias, value) in declarations {
+        manifest::validate_name(&alias)?;
+        let Value::Table(mut defaults) = value else {
+            bail!("source `{alias}` must be a table")
+        };
+        let (selection, excluded) = parse_selection(&alias, &mut defaults)?;
+        if defaults.contains_key("command") || defaults.contains_key("app") {
+            let app = app_repository(defaults, selection, excluded, agents, paths)
+                .with_context(|| format!("source `{alias}`"))?;
+            apps.insert(alias, app);
+            continue;
+        }
+        let repo = parse_git_repository(&alias, &mut defaults, excluded, agents, paths)?;
+        groups.insert(
+            alias,
+            GitDeclaration {
+                group: repo,
+                defaults,
+                selection,
+            },
+        );
+    }
+    let members = expand_members(&mut skills, &mut groups, &mut apps, paths)?;
+    let groups = groups
+        .into_iter()
+        .filter_map(|(alias, decl)| decl.selection.is_none().then_some((alias, decl.group)))
+        .collect();
+    Ok(Declared {
+        groups,
+        apps,
+        skills,
+        members,
+    })
+}
+
+fn collect_declarations(table: &mut Table) -> Result<Table> {
     let mut declarations = Table::new();
     for key in TABLES {
         match table.remove(key) {
@@ -416,119 +475,112 @@ pub fn parse(table: &mut Table, agents: &[Agent], paths: &Paths) -> Result<Decla
             Some(_) => bail!("`{key}` must be a table"),
         }
     }
-    let mut skills = match table.remove("skills") {
-        None => Table::new(),
-        Some(Value::Table(value)) => value,
-        Some(_) => bail!("`skills` must be a table"),
+    Ok(declarations)
+}
+
+fn parse_name_list(alias: &str, key: &str, value: Value) -> Result<Vec<String>> {
+    let Value::Array(values) = value else {
+        bail!("source `{alias}` {key} must be an array of names");
     };
-    let mut groups = BTreeMap::new();
-    let mut apps = BTreeMap::new();
-    let mut selections = BTreeMap::new();
-    for (alias, value) in declarations {
-        manifest::validate_name(&alias)?;
-        let Value::Table(mut defaults) = value else {
-            bail!("source `{alias}` must be a table")
+    let mut names = Vec::new();
+    for value in values {
+        let Value::String(name) = value else {
+            bail!("source `{alias}` {key} must contain names");
         };
-        let selection = defaults.remove("skills");
-        let exclusions = defaults.remove("exclude");
-        if exclusions.is_some() && selection != Some(Value::String("*".into())) {
-            bail!("source `{alias}` exclude requires skills = \"*\"");
+        manifest::validate_name(&name)?;
+        if !names.contains(&name) {
+            names.push(name);
         }
-        let excluded = match exclusions {
-            None => BTreeSet::new(),
-            Some(Value::Array(values)) => {
-                let mut names = BTreeSet::new();
-                for value in values {
-                    let Value::String(name) = value else {
-                        bail!("source `{alias}` exclude must contain names")
-                    };
-                    manifest::validate_name(&name)?;
-                    names.insert(name);
-                }
-                names
-            }
-            Some(_) => bail!("source `{alias}` exclude must be an array of names"),
-        };
-        let selection = match selection {
-            None => Some(Vec::new()),
-            Some(Value::String(value)) if value == "*" => None,
-            Some(Value::Array(values)) => {
-                let mut names = Vec::new();
-                for value in values {
-                    let Value::String(name) = value else {
-                        bail!("source `{alias}` skills must contain names")
-                    };
-                    manifest::validate_name(&name)?;
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-                Some(names)
-            }
-            _ => bail!("source `{alias}` skills must be an array or \"*\""),
-        };
-        if defaults.contains_key("command") || defaults.contains_key("app") {
-            let app = app_repository(&alias, defaults, selection, excluded, agents, paths)
-                .with_context(|| format!("source `{alias}`"))?;
-            apps.insert(alias, app);
-            continue;
+    }
+    Ok(names)
+}
+
+fn parse_selection(
+    alias: &str,
+    defaults: &mut Table,
+) -> Result<(Option<Vec<String>>, BTreeSet<String>)> {
+    let selection = defaults.remove("skills");
+    let exclusions = defaults.remove("exclude");
+    if exclusions.is_some() && selection != Some(Value::String("*".into())) {
+        bail!("source `{alias}` exclude requires skills = \"*\"");
+    }
+    let excluded = match exclusions {
+        None => BTreeSet::new(),
+        Some(value) => parse_name_list(alias, "exclude", value)?
+            .into_iter()
+            .collect(),
+    };
+    let selection = match selection {
+        None => Some(Vec::new()),
+        Some(Value::String(value)) if value == "*" => None,
+        Some(value @ Value::Array(_)) => Some(parse_name_list(alias, "skills", value)?),
+        _ => bail!("source `{alias}` skills must be an array or \"*\""),
+    };
+    Ok((selection, excluded))
+}
+
+fn parse_git_repository(
+    alias: &str,
+    defaults: &mut Table,
+    excluded: BTreeSet<String>,
+    agents: &[Agent],
+    paths: &Paths,
+) -> Result<Repository> {
+    if !defaults.contains_key("source") {
+        bail!("source `{alias}` requires source, command or app")
+    }
+    let scope = match defaults.remove("subdir") {
+        None => None,
+        Some(Value::String(dir)) => {
+            manifest::directory(&dir).with_context(|| format!("source `{alias}`"))?
         }
-        if !defaults.contains_key("source") {
-            bail!("source `{alias}` requires source, command or app")
-        }
-        // A source's `subdir` scopes its lookups. A member's own `subdir` still
-        // names the exact directory of its SKILL.md.
-        let scope = match defaults.remove("subdir") {
-            None => None,
-            Some(Value::String(dir)) => {
-                manifest::directory(&dir).with_context(|| format!("source `{alias}`"))?
-            }
-            Some(_) => bail!("source `{alias}` subdir must be a string"),
-        };
-        if defaults
-            .keys()
-            .any(|k| !matches!(k.as_str(), "source" | "ref" | "agents" | "profiles" | "os"))
-        {
-            bail!(
-                "source `{alias}` only supports source, ref, subdir, skills, exclude, agents, profiles, and os"
-            );
-        }
-        let skill = manifest::parse_skill(&alias, Value::Table(defaults.clone()), agents, paths)?;
-        if !matches!(skill.origin, Origin::Git(_)) {
-            bail!("source `{alias}` requires source, command or app")
-        }
-        selections.insert(alias.clone(), selection);
-        groups.insert(
-            alias.clone(),
-            Repository {
-                alias,
-                defaults,
-                scope,
-                overrides: BTreeSet::new(),
-                excluded,
-            },
+        Some(_) => bail!("source `{alias}` subdir must be a string"),
+    };
+    if defaults
+        .keys()
+        .any(|k| !matches!(k.as_str(), "source" | "ref" | "agents" | "profiles" | "os"))
+    {
+        bail!(
+            "source `{alias}` only supports source, ref, subdir, skills, exclude, agents, profiles, and os"
         );
     }
-    let mut members = Vec::new();
+    let mut probe = defaults.clone();
+    let source = manifest::take_non_empty_str(&mut probe, "source")?
+        .with_context(|| format!("source `{alias}` requires source, command or app"))?;
+    let git_ref = manifest::take_non_empty_str(&mut probe, "ref")?;
+    let url = manifest::source_url(&source)?;
+    let targets = Targets::parse(&mut probe, agents, paths)?;
+    Ok(Repository {
+        alias: alias.to_owned(),
+        repo: GitSource {
+            source,
+            url,
+            git_ref,
+        },
+        scope,
+        targets,
+        overrides: BTreeSet::new(),
+        excluded,
+    })
+}
+
+fn expand_members(
+    skills: &mut Table,
+    groups: &mut BTreeMap<String, GitDeclaration>,
+    apps: &mut BTreeMap<String, App>,
+    paths: &Paths,
+) -> Result<Members> {
+    let mut app_members = Vec::new();
     let mut provided = Members::new();
-    for (name, value) in &mut skills {
-        let alias = match &*value {
-            Value::String(alias) if manifest::validate_name(alias).is_ok() => alias.clone(),
-            Value::Table(options) => match (options.get("repository"), options.get("source")) {
-                (Some(Value::String(alias)), _) => alias.clone(),
-                (Some(_), _) => bail!("skill `{name}` repository must be an alias"),
-                (None, Some(Value::String(alias))) if manifest::validate_name(alias).is_ok() => {
-                    alias.clone()
-                }
-                _ => continue,
-            },
-            _ => continue,
+    for (name, value) in skills.iter_mut() {
+        let Some(alias) = skill_alias(name, value)? else {
+            continue;
         };
         if value.is_str() {
             *value = Value::Table(Table::new());
         }
         let Value::Table(options) = value else {
-            unreachable!()
+            continue;
         };
         if options.remove("repository").is_none() {
             options.remove("source");
@@ -539,58 +591,76 @@ pub fn parse(table: &mut Table, agents: &[Agent], paths: &Paths) -> Result<Decla
         if let Some(app) = apps.get_mut(&alias) {
             app.overrides.insert(
                 name.clone(),
-                member_targets(name, options, &app.defaults, agents, paths)?,
+                member_targets(name, options, &app.defaults, paths)?,
             );
-            members.push(name.clone());
+            app_members.push(name.clone());
             continue;
         }
-        let group = groups.get_mut(&alias).with_context(|| {
+        let GitDeclaration { group, defaults, .. } = groups.get_mut(&alias).with_context(|| {
             format!(
                 "skill `{name}` refers to unknown source `{alias}`: declare [sources.{alias}], or use owner/repo, a git URL, or an absolute path"
             )
         })?;
-        let mut merged = group.defaults.clone();
+        let mut merged = defaults.clone();
         merged.extend(options.clone());
         *options = merged;
         group.overrides.insert(name.clone());
         provided.insert(name.clone(), (alias, group.scope.clone()));
     }
-    for (alias, selection) in &selections {
-        if let Some(names) = selection {
-            let group = &groups[alias];
-            for name in names {
-                if group.overrides.contains(name) {
-                    continue;
-                }
-                if skills
-                    .insert(name.clone(), Value::Table(group.defaults.clone()))
-                    .is_some()
-                {
-                    let other = match provided.get(name) {
-                        Some((other, _)) => format!("source `{other}`"),
-                        None => "the `[skills]` entry".into(),
-                    };
-                    bail!(
-                        "source `{alias}` skill `{name}` conflicts with another declaration, {other}; keep one, or write {name} = {{ source = \"{alias}\", ... }} to customize this source's copy"
-                    );
-                }
-                provided.insert(name.clone(), (alias.clone(), group.scope.clone()));
+    for (
+        alias,
+        GitDeclaration {
+            group,
+            defaults,
+            selection,
+        },
+    ) in groups.iter()
+    {
+        let Some(names) = selection else { continue };
+        for name in names {
+            if group.overrides.contains(name) {
+                continue;
             }
+            if skills
+                .insert(name.clone(), Value::Table(defaults.clone()))
+                .is_some()
+            {
+                let other = match provided.get(name) {
+                    Some((other, _)) => format!("source `{other}`"),
+                    None => "the `[skills]` entry".into(),
+                };
+                bail!(
+                    "source `{alias}` skill `{name}` conflicts with another declaration, {other}; keep one, or write {name} = {{ source = \"{alias}\", ... }} to customize this source's copy"
+                );
+            }
+            provided.insert(name.clone(), (alias.clone(), group.scope.clone()));
         }
     }
     // App members are added once their app's export is known.
-    for name in members {
+    for name in app_members {
         skills.remove(&name);
     }
-    table.insert("skills".into(), Value::Table(skills));
-    groups.retain(|alias, _| selections[alias].is_none());
-    Ok((groups, apps, provided))
+    Ok(provided)
+}
+
+fn skill_alias(name: &str, value: &Value) -> Result<Option<String>> {
+    match value {
+        Value::String(alias) if manifest::validate_name(alias).is_ok() => Ok(Some(alias.clone())),
+        Value::Table(options) => match (options.get("repository"), options.get("source")) {
+            (Some(Value::String(alias)), _) => Ok(Some(alias.clone())),
+            (Some(_), _) => bail!("skill `{name}` repository must be an alias"),
+            (None, Some(Value::String(alias))) if manifest::validate_name(alias).is_ok() => {
+                Ok(Some(alias.clone()))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// An app source: `command` exports skills into `{output}`, or `app` names an
 /// app skl knows, such as Xcode.
 fn app_repository(
-    alias: &str,
     mut defaults: Table,
     skills: Option<Vec<String>>,
     exclude: BTreeSet<String>,
@@ -612,38 +682,38 @@ fn app_repository(
         Some(Value::String(name)) => Some(Preset::named(&name)?),
         Some(_) => bail!("`app` must be a name"),
     };
-    let mut timeout = None;
-    if let Some(preset) = preset {
+    let timeout = manifest::parse_timeout(&mut defaults)?;
+    let producer = if let Some(preset) = preset {
         if defaults.contains_key("command") || defaults.contains_key("version-command") {
             bail!("set either `app` or `command`, not both");
         }
-        timeout = match defaults.remove("timeout") {
-            None => None,
-            Some(Value::Integer(n)) if (1..=300).contains(&n) => Some(n as u64),
-            Some(_) => bail!("timeout must be an integer from 1 to 300 seconds"),
-        };
-        defaults
-            .entry("os")
-            .or_insert_with(|| Value::Array(vec![Value::String(preset.os().into())]));
-        defaults.insert("path".into(), Value::String(".".into()));
-    }
-    let template = manifest::parse_skill(alias, Value::Table(defaults), agents, paths)?;
-    let producer = match (preset, template.origin) {
-        (Some(preset), _) => preset.producer(timeout),
-        (None, Origin::Command(origin)) => {
-            if !origin.command.iter().any(|arg| arg == "{output}") {
-                bail!("`command` must export skills into the `{{output}}` directory");
-            }
-            origin
+        preset.producer(timeout)
+    } else {
+        let command = manifest::parse_argv(defaults.remove("command"), "command")?
+            .context("an app source sets `command` or `app`")?;
+        if !command.iter().any(|arg| arg == "{output}") {
+            bail!("`command` must export skills into the `{{output}}` directory");
         }
-        (None, _) => unreachable!("an app source sets command"),
+        let version_command =
+            manifest::parse_argv(defaults.remove("version-command"), "version-command")?;
+        manifest::CommandOrigin {
+            command,
+            version_command,
+            timeout: timeout.unwrap_or(30),
+        }
     };
+    let mut targets = Targets::parse(&mut defaults, agents, paths)?;
+    if let Some(preset) = preset
+        && targets.os.is_empty()
+    {
+        targets.os.push(preset.os());
+    }
     Ok(App {
         producer,
         preset,
         skills,
         exclude,
-        defaults: template.targets,
+        defaults: targets,
         overrides: BTreeMap::new(),
     })
 }
@@ -651,9 +721,8 @@ fn app_repository(
 /// The settings an app member overrides, inheriting the rest from its source.
 fn member_targets(
     name: &str,
-    options: &Table,
+    options: &mut Table,
     defaults: &Targets,
-    agents: &[Agent],
     paths: &Paths,
 ) -> Result<Targets> {
     if let Some(key) = options
@@ -664,37 +733,24 @@ fn member_targets(
             "skill `{name}` comes from an app, so it can only override agents, profiles, and os, not `{key}`"
         );
     }
-    let mut probe = options.clone();
-    probe.insert("path".into(), Value::String(".".into()));
-    let parsed = manifest::parse_skill(name, Value::Table(probe), agents, paths)?;
-    let parsed = parsed.targets;
     let mut targets = defaults.clone();
-    if options.contains_key("agents") {
-        targets.agents = parsed.agents;
-    }
-    if options.contains_key("profiles") {
-        targets.profiles = parsed.profiles;
+    if let Some(value) = options.remove("agents") {
+        targets.agents = manifest::agent_list(&value, paths)?;
     }
     if options.contains_key("os") {
-        targets.os = parsed.os;
+        targets.os = manifest::parse_os(options)?;
+    }
+    if options.contains_key("profiles") {
+        targets.profiles = manifest::parse_profiles(options)?;
     }
     Ok(targets)
 }
 
-pub fn discover(
-    git: &Git,
-    group: &Repository,
-    agents: &[Agent],
-    paths: &Paths,
-) -> Result<(Coverage, String)> {
-    let skill = group.skill("repository", agents, paths)?;
-    let Origin::Git(origin) = skill.origin else {
-        unreachable!()
-    };
-    let commit = git.resolve(&origin.repo.url, origin.repo.git_ref.as_deref())?;
-    let repo = git.ensure_commit(&origin.repo.url, &commit)?;
+pub fn discover(git: &Git, group: &Repository) -> Result<(Coverage, String)> {
+    let commit = git.resolve(&group.repo.url, group.repo.git_ref.as_deref())?;
+    let repo = git.ensure_commit(&group.repo.url, &commit)?;
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for candidate in git.candidates_under(&repo, &commit, origin.scope.as_deref())? {
+    for candidate in git.candidates_under(&repo, &commit, group.scope.as_deref())? {
         manifest::validate_name(&candidate.name)?;
         found
             .entry(candidate.name)
@@ -708,7 +764,7 @@ pub fn discover(
             1 => String::new(),
             n => format!(" and {} other names", n - 1),
         };
-        let within = match &origin.scope {
+        let within = match &group.scope {
             Some(scope) => format!(" under `{scope}`"),
             None => String::new(),
         };
@@ -725,13 +781,13 @@ pub fn discover(
     }
     let members = found
         .into_iter()
-        .map(|(name, mut dirs)| (name, dirs.remove(0)))
+        .filter_map(|(name, dirs)| Some((name, dirs.into_iter().next()?)))
         .collect();
     Ok((
         Coverage {
-            source: origin.repo.source,
-            git_ref: origin.repo.git_ref,
-            subdir: origin.scope,
+            source: group.repo.source.clone(),
+            git_ref: group.repo.git_ref.clone(),
+            subdir: group.scope.clone(),
             producer: None,
             members,
         },
@@ -739,9 +795,7 @@ pub fn discover(
     ))
 }
 
-/// Explains names that two declarations both provide, with the change that keeps
-/// each copy. `location` describes where source `alias` gets its skills, and
-/// `other` is one of the skills it collides with.
+/// Explains names that two declarations both provide, with the change that keeps each copy.
 pub fn conflict(
     paths: &Paths,
     manifest: &Manifest,
@@ -750,7 +804,6 @@ pub fn conflict(
     names: &[String],
     other: &Skill,
 ) -> anyhow::Error {
-    // Whether a source selects with "*", and whether it already has an exclude list.
     let wildcard = |alias: &str| -> Option<bool> {
         if let Some(group) = manifest.repositories.get(alias) {
             return Some(!group.excluded.is_empty());
@@ -758,8 +811,11 @@ pub fn conflict(
         let app = manifest.apps.get(alias)?;
         app.skills.is_none().then_some(!app.exclude.is_empty())
     };
-    let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
-    let quoted = quoted.join(", ");
+    let quoted = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let exclude = |alias: &str, existing: bool| {
         if existing {
             format!("add {quoted} to the exclude list of source `{alias}`")
@@ -778,7 +834,7 @@ pub fn conflict(
     };
     let other_location = match &other.origin {
         Origin::Git(origin) => Some(origin.repo.source.clone()),
-        Origin::Command(origin) => Some(origin.command[0].clone()),
+        Origin::Command(origin) => origin.program().ok().map(str::to_owned),
         Origin::Local(dir) | Origin::OptionalLocal(dir) if other.group.is_none() => {
             Some(paths.tilde(dir))
         }
@@ -795,53 +851,41 @@ pub fn conflict(
         }
         _ => other_name.clone(),
     };
-    let mut ways = Vec::new();
-    match wildcard(alias) {
-        Some(existing) => ways.push(format!("keep {other_name}'s: {}", exclude(alias, existing))),
-        None => ways.push(format!(
-            "keep {other_name}'s: remove {listed} from source `{alias}`"
-        )),
-    }
-    match &other.group {
+    let keep_other = match wildcard(alias) {
+        Some(existing) => format!("keep {other_name}'s: {}", exclude(alias, existing)),
+        None => format!("keep {other_name}'s: remove {listed} from source `{alias}`"),
+    };
+    let keep_this = match &other.group {
         Some(group) => match wildcard(group) {
-            Some(existing) => ways.push(format!(
-                "keep source `{alias}`'s: {}",
-                exclude(group, existing)
-            )),
-            None => ways.push(format!(
-                "keep source `{alias}`'s: remove {listed} from source `{group}`"
-            )),
+            Some(existing) => format!("keep source `{alias}`'s: {}", exclude(group, existing)),
+            None => format!("keep source `{alias}`'s: remove {listed} from source `{group}`"),
         },
-        None => ways.push(format!(
+        None => format!(
             "keep source `{alias}`'s: make each `[skills]` entry name the source instead, as in {} = \"{alias}\"",
-            names[0]
-        )),
-    }
+            names.first().map_or("", String::as_str)
+        ),
+    };
     let (noun, verb) = if names.len() == 1 {
         ("skill", "conflicts")
     } else {
         ("skills", "conflict")
     };
     anyhow::anyhow!(
-        "{noun} {listed} from {this} {verb} with another declaration, {that}. Keep one copy:\n  {}",
-        ways.join("\n  ")
+        "{noun} {listed} from {this} {verb} with another declaration, {that}. Keep one copy:\n  {keep_other}\n  {keep_this}"
     )
 }
 
 /// A skill name that a declared source shares with another declaration.
 pub struct Clash<'a> {
     pub alias: String,
-    /// Where the source gets its skills, such as its Git repository.
     pub location: Option<String>,
     pub name: String,
     pub other: &'a Skill,
 }
 
-/// Reports every name that a declared source shares with others, one message for
-/// each pair of declarations.
-pub fn conflicts(paths: &Paths, manifest: &Manifest, found: Vec<Clash>) -> Result<()> {
-    // One entry per pair, keeping the first clash to describe the other side.
-    let mut pairs: Vec<(Clash, Vec<String>)> = Vec::new();
+/// Reports every name that a declared source shares with others, one message per pair.
+pub fn conflicts(paths: &Paths, manifest: &Manifest, found: Vec<Clash<'_>>) -> Result<()> {
+    let mut pairs: Vec<(Clash<'_>, Vec<String>)> = Vec::new();
     for clash in found {
         let pair = pairs.iter_mut().find(|(first, _)| {
             first.alias == clash.alias && first.other.group == clash.other.group
@@ -874,21 +918,6 @@ pub fn conflicts(paths: &Paths, manifest: &Manifest, found: Vec<Clash>) -> Resul
     bail!("{}", messages.join("\n"))
 }
 
-pub fn matches(
-    group: &Repository,
-    coverage: &Coverage,
-    agents: &[Agent],
-    paths: &Paths,
-) -> Result<bool> {
-    let skill = group.skill("repository", agents, paths)?;
-    let Origin::Git(origin) = skill.origin else {
-        unreachable!()
-    };
-    Ok(origin.repo.source == coverage.source
-        && origin.repo.git_ref == coverage.git_ref
-        && origin.scope == coverage.subdir)
-}
-
 pub fn append(
     paths: &Paths,
     manifest: &mut Manifest,
@@ -900,37 +929,32 @@ pub fn append(
             continue;
         };
         for (name, subdir) in &coverage.members {
-            if group.overrides.contains(name) || group.excluded.contains(name) {
-                continue;
+            if !group.overrides.contains(name) && !group.excluded.contains(name) {
+                members.push(group.member_skill(name, subdir.clone()));
             }
-            let mut skill = group.skill(name, &manifest.agents, paths)?;
-            let Origin::Git(origin) = &mut skill.origin else {
-                unreachable!()
-            };
-            origin.subdir = Some(subdir.clone());
-            members.push(skill);
         }
     }
-    // Wildcards can collide with explicit entries and with each other.
+    append_members(paths, manifest, members)
+}
+
+pub fn append_members(paths: &Paths, manifest: &mut Manifest, members: Vec<Skill>) -> Result<()> {
+    let mut seen: BTreeMap<_, _> = manifest.skills.iter().map(|s| (&s.name, s)).collect();
     let mut clashes = Vec::new();
-    for (index, skill) in members.iter().enumerate() {
-        let Some(other) = manifest
-            .skills
-            .iter()
-            .chain(&members[..index])
-            .find(|s| s.name == skill.name)
-        else {
-            continue;
-        };
-        let Origin::Git(origin) = &skill.origin else {
-            unreachable!()
-        };
-        clashes.push(Clash {
-            alias: skill.group.clone().expect("a wildcard member has a source"),
-            location: Some(origin.repo.source.clone()),
-            name: skill.name.clone(),
-            other,
-        });
+    for skill in &members {
+        if let Some(&other) = seen.get(&skill.name)
+            && let Some(alias) = &skill.group
+        {
+            clashes.push(Clash {
+                alias: alias.clone(),
+                location: match &skill.origin {
+                    Origin::Git(origin) => Some(origin.repo.source.clone()),
+                    _ => None,
+                },
+                name: skill.name.clone(),
+                other,
+            });
+        }
+        seen.entry(&skill.name).or_insert(skill);
     }
     conflicts(paths, manifest, clashes)?;
     manifest.skills.extend(members);
@@ -938,18 +962,16 @@ pub fn append(
 }
 
 pub fn pending(
-    paths: &Paths,
     manifest: &Manifest,
     coverage: &BTreeMap<String, Coverage>,
     active: &crate::profile::Active,
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     let mut pending = Vec::new();
     for (alias, group) in &manifest.repositories {
-        if group.skill(alias, &manifest.agents, paths)?.enabled(active)
-            && match coverage.get(alias) {
-                None => true,
-                Some(entry) => !matches(group, entry, &manifest.agents, paths)?,
-            }
+        if group.enabled(active)
+            && !coverage
+                .get(alias)
+                .is_some_and(|entry| group.matches_coverage(entry))
         {
             pending.push(alias.clone());
         }
@@ -959,11 +981,10 @@ pub fn pending(
             pending.push(alias.clone());
         }
     }
-    Ok(pending)
+    pending
 }
 
 /// Remove wildcard-derived skills without allowing discovery to add them back.
-/// Coverage stays complete; exclusions only filter the expanded manifest.
 pub fn exclude_removed(
     paths: &Paths,
     doc: &mut toml_edit::DocumentMut,
@@ -994,12 +1015,7 @@ pub fn exclude_removed(
         if direct.is_none() && aliases.is_empty() && listed.is_empty() {
             bail!("`{name}` isn't in the manifest; wildcard members require a previous `skl sync`");
         }
-        if let Some(skills) = doc
-            .get_mut("skills")
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            skills.remove(name);
-        }
+        remove_skill_entry(doc, name);
         for alias in listed {
             if let Some(list) = declaration_mut(doc, &alias)
                 .and_then(|group| group.get_mut("skills"))

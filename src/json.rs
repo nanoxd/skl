@@ -1,20 +1,16 @@
 //! Versioned, single-document output for read-only inspection commands.
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::{
-    doctor::{self, Diagnostic},
-    export, info,
-    lock::Lock,
-    manifest,
-    paths::Paths,
-    profile::Active,
-    sync,
-};
+use crate::doctor::{self, Diagnostic};
+use crate::info;
+use crate::manifest;
+use crate::paths::Paths;
+use crate::plugins::InstallStatus;
+use crate::profile::Active;
+use crate::sync;
 
 pub(crate) fn emit(command: &str, status: &str, data: Value, diagnostics: Value) -> Result<()> {
     let text = serde_json::to_string(&json!({
@@ -35,40 +31,37 @@ pub fn error(command: &str, error: &anyhow::Error) {
         let _ = emit(command, "error", Value::Null, issues);
         return;
     }
-    let issue = Diagnostic {
-        code: "runtime-error",
-        skill: None,
-        path: None,
-        message: format!("{error:#}"),
-        remedy: if command == "search" {
+    let issue = Diagnostic::new(
+        "runtime-error",
+        None,
+        None,
+        format!("{error:#}"),
+        if command == "search" {
             "Check the query, search endpoint and network connection, then retry."
         } else {
             "Correct the reported configuration or filesystem error and retry."
         },
-    };
+    );
     if let Ok(issues) = diagnostics(&[issue]) {
         let _ = emit(command, "error", Value::Null, issues);
     }
-}
-
-fn absolute(path: &Path) -> Result<PathBuf> {
-    Ok(std::path::absolute(path)?)
 }
 
 fn path_value(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(absolute(path)?)?)
 }
 
-fn report_value(mut report: info::Report) -> Result<Value> {
+pub(crate) fn report_value(mut report: info::Report) -> Result<Value> {
     report.manifest = absolute(&report.manifest)?;
     report.content_path = report.content_path.as_deref().map(absolute).transpose()?;
     for link in &mut report.links {
         link.path = absolute(&link.path)?;
+        let parent = link.path.parent().context("link path has no parent")?;
         for value in [&mut link.target, &mut link.recorded_target]
             .into_iter()
             .flatten()
         {
-            *value = absolute(&link.path.parent().unwrap().join(&*value))?;
+            *value = absolute(parent.join(&*value))?;
         }
     }
     Ok(serde_json::to_value(report)?)
@@ -85,188 +78,166 @@ pub(crate) fn plugin_value(mut report: crate::plugins::Report) -> Result<Value> 
         .into_iter()
         .flatten()
         {
-            *path = absolute(path)?;
+            *path = absolute(&*path)?;
         }
     }
     Ok(serde_json::to_value(report)?)
 }
 
-pub fn info(paths: &Paths, active: &Active, name: &str) -> Result<bool> {
-    if let Some(report) = info::plugin(paths, active, name)? {
-        emit("info", "ok", plugin_value(report)?, json!([]))?;
-        return Ok(true);
-    }
-    let report = info::collect(paths, active, name)?;
-    // Info reports observations; an unhealthy installation is still a successful inspection.
-    emit("info", "ok", report_value(report)?, json!([]))?;
-    Ok(true)
-}
-
 pub(crate) fn diagnostics(issues: &[Diagnostic]) -> Result<Value> {
     issues
         .iter()
-        .map(|issue| {
-            let Diagnostic {
-                code,
-                skill,
-                path,
-                message,
-                remedy,
-            } = issue;
+        .map(|d| {
             Ok(json!({
-                "code": code, "severity": "error", "skill": skill,
-                "path": path.as_deref().map(path_value).transpose()?,
-                "message": message, "remedy": remedy,
+                "code": d.code,
+                "severity": "error",
+                "skill": d.skill,
+                "path": d.path.as_deref().map(path_value).transpose()?,
+                "message": d.message,
+                "remedy": d.remedy,
             }))
         })
         .collect::<Result<Vec<_>>>()
         .map(Value::Array)
 }
 
+pub fn health(command: &str, data: Value, issues: &[Diagnostic]) -> Result<bool> {
+    let ok = issues.is_empty();
+    emit(
+        command,
+        if ok { "ok" } else { "unhealthy" },
+        data,
+        diagnostics(issues)?,
+    )?;
+    Ok(ok)
+}
+
 pub fn doctor(paths: &Paths, active: &Active) -> Result<bool> {
     let issues = doctor::collect(paths, active)?;
-    let healthy = issues.is_empty();
-    emit(
+    health(
         "doctor",
-        if healthy { "ok" } else { "unhealthy" },
         json!({
             "active_profiles": active.names,
             "profile_source": active.from.to_string(),
         }),
-        diagnostics(&issues)?,
-    )?;
-    Ok(healthy)
+        &issues,
+    )
 }
 
 pub fn list(paths: &Paths, active: &Active) -> Result<bool> {
-    let mut manifest = manifest::load(paths)?;
-    let lock = Lock::load(&paths.lock())?;
+    let loaded = manifest::Loaded::open(paths)?;
     let records = sync::owned_links(paths)?;
-    crate::repositories::append(paths, &mut manifest, &lock.repositories)?;
-    let explicit: BTreeSet<_> = manifest.skills.iter().map(|s| s.name.clone()).collect();
-    export::append(paths, &mut manifest, &lock.commands, &Default::default())?;
-    let mut issues = vec![];
-    for alias in crate::repositories::pending(paths, &manifest, &lock.repositories, active)? {
-        issues.push(Diagnostic {
-            code: "source-not-locked",
-            skill: None,
-            path: Some(paths.lock()),
-            message: format!("source `{alias}` wildcard coverage is missing or stale"),
-            remedy: "Run skl sync to discover the source's skills.",
-        });
-    }
-    let mut skills = vec![];
-    let mut sorted: Vec<_> = manifest.skills.iter().collect();
+    let mut issues: Vec<Diagnostic> =
+        crate::repositories::pending(&loaded.manifest, &loaded.lock.repositories, active)
+            .into_iter()
+            .map(|alias| Diagnostic::missing_source(paths, &alias))
+            .collect();
+    let skills = list_skills(paths, active, &loaded, &records, &mut issues)?;
+    let unmanaged = list_unmanaged(&loaded.manifest, &records)?;
+    let plugins = list_plugins(paths, active, &loaded, &mut issues)?;
+    health(
+        "list",
+        json!({
+            "skills": skills,
+            "plugins": plugins,
+            "unmanaged": unmanaged,
+            "active_profiles": active.names,
+            "profile_source": active.from.to_string(),
+        }),
+        &issues,
+    )
+}
+
+fn list_skills(
+    paths: &Paths,
+    active: &Active,
+    loaded: &manifest::Loaded,
+    records: &std::collections::BTreeMap<PathBuf, PathBuf>,
+    issues: &mut Vec<Diagnostic>,
+) -> Result<Vec<Value>> {
+    let mut sorted: Vec<_> = loaded.manifest.skills.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut skills = Vec::with_capacity(sorted.len());
     for skill in sorted {
-        // Keep the same health/exit criteria as the human list command.
         if skill.enabled(active) {
-            for agent in &skill.targets.agents {
-                let link = agent.dir.join(&skill.name);
-                if !(link.is_symlink() && link.join("SKILL.md").is_file()) {
-                    issues.push(Diagnostic {
-                        code: "not-linked",
-                        skill: Some(skill.name.clone()),
-                        path: Some(link),
-                        message: format!("skill is not linked for {}", agent.id),
-                        remedy: "Run skl sync to fix missing links.",
-                    });
-                }
+            for (agent, link) in skill.missing_links() {
+                issues.push(Diagnostic::new(
+                    "not-linked",
+                    Some(&skill.name),
+                    Some(link),
+                    format!("skill is not linked for {agent}"),
+                    "Run skl sync to fix missing links.",
+                ));
             }
         }
         skills.push(report_value(info::collect_loaded(
             paths,
             active,
             &skill.name,
-            &manifest,
-            &lock,
-            &records,
-            explicit.contains(&skill.name),
+            loaded,
+            records,
         )?)?);
     }
-    let mut seen = BTreeSet::new();
-    let mut unmanaged = vec![];
-    for agent in manifest
-        .agents
-        .iter()
-        .chain(manifest.skills.iter().flat_map(|s| &s.targets.agents))
-    {
-        if !seen.insert(agent.dir.clone()) {
-            continue;
-        }
-        // Match human list's best-effort directory discovery.
-        let Ok(entries) = fs::read_dir(&agent.dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            let name = crate::file_name(&path);
-            if name.starts_with('.') {
-                continue;
-            }
-            let target = fs::read_link(&path).ok();
-            if target.is_some() && records.get(&path) == target.as_ref() {
-                continue;
-            }
-            let kind = if target.is_some() {
-                "symlink"
-            } else if path.is_dir() {
-                "directory"
-            } else {
-                "file"
-            };
-            let target = target
-                .map(|t| path_value(&path.parent().unwrap().join(t)))
-                .transpose()?;
-            unmanaged.push(json!({
-                "agent": agent.id, "name": name, "path": path_value(&path)?,
-                "kind": kind, "target": target,
-            }));
+    Ok(skills)
+}
+
+fn list_unmanaged(
+    manifest: &manifest::Manifest,
+    records: &std::collections::BTreeMap<PathBuf, PathBuf>,
+) -> Result<Value> {
+    let mut entries = info::collect_unmanaged(manifest, records);
+    for entry in &mut entries {
+        entry.path = absolute(&entry.path)?;
+        if let Some(target) = &mut entry.target {
+            let parent = entry
+                .path
+                .parent()
+                .context("unmanaged path has no parent")?;
+            *target = absolute(parent.join(&*target))?;
         }
     }
-    unmanaged.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    entries.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+    Ok(serde_json::to_value(entries)?)
+}
+
+fn list_plugins(
+    paths: &Paths,
+    active: &Active,
+    loaded: &manifest::Loaded,
+    issues: &mut Vec<Diagnostic>,
+) -> Result<Vec<Value>> {
     let state = crate::plugins::State::load(paths)?;
-    let mut plugins = vec![];
-    let mut sorted: Vec<_> = manifest.plugins.iter().collect();
+    let mut sorted: Vec<_> = loaded.manifest.plugins.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut plugins = Vec::with_capacity(sorted.len());
     for plugin in sorted {
-        let report = crate::plugins::report(paths, active, plugin, &lock, &state)?;
-        // Keep the same health criteria as the human list command.
+        let report = crate::plugins::report(paths, active, plugin, &loaded.lock, &state)?;
         for agent in &report.agents {
             let (code, message) = match agent.status {
-                crate::plugins::InstallStatus::NotInstalled
-                | crate::plugins::InstallStatus::Outdated => (
+                InstallStatus::NotInstalled | InstallStatus::Outdated => (
                     "plugin-not-installed",
                     format!("plugin is not installed for {}", agent.agent),
                 ),
-                crate::plugins::InstallStatus::Changed => (
+                InstallStatus::Changed => (
                     "plugin-changed",
                     format!("{}'s copy changed since skl made it", agent.agent),
                 ),
-                _ => continue,
+                InstallStatus::Installed
+                | InstallStatus::Unavailable
+                | InstallStatus::Disabled
+                | InstallStatus::Stale => continue,
             };
-            issues.push(Diagnostic {
+            issues.push(Diagnostic::new(
                 code,
-                skill: Some(plugin.name.clone()),
-                path: agent.install_path.clone(),
+                Some(&plugin.name),
+                agent.install_path.clone(),
                 message,
-                remedy: "Run skl sync to install plugins.",
-            });
+                "Run skl sync to install plugins.",
+            ));
         }
         plugins.push(plugin_value(report)?);
     }
-    let healthy = issues.is_empty();
-    emit(
-        "list",
-        if healthy { "ok" } else { "unhealthy" },
-        json!({
-            "skills": skills, "plugins": plugins, "unmanaged": unmanaged,
-            "active_profiles": active.names, "profile_source": active.from.to_string(),
-        }),
-        diagnostics(&issues)?,
-    )?;
-    Ok(healthy)
+    Ok(plugins)
 }
 
 #[cfg(test)]

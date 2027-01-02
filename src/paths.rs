@@ -88,6 +88,22 @@ impl Paths {
         self.data.join("store")
     }
 
+    pub fn store_dir(&self, url: &str, commit: &str, subdir: &str) -> PathBuf {
+        self.store()
+            .join(crate::git::cache_key(url))
+            .join(commit)
+            .join(crate::sync::store_name(subdir))
+    }
+
+    /// Extracts `(repo_or_bucket, commit_or_digest)` from a path inside `<data>/store`.
+    pub fn store_live_key(&self, target: &Path) -> Option<(String, String)> {
+        let rest = target.strip_prefix(self.store()).ok()?;
+        let mut parts = rest
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        Some((parts.next()?, parts.next()?))
+    }
+
     pub fn state(&self) -> PathBuf {
         self.data.join("state.toml")
     }
@@ -209,6 +225,10 @@ pub fn tree_spec(commit: &str, dir: &str) -> String {
     } else {
         format!("{commit}:{dir}")
     }
+}
+
+pub fn short_sha(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 pub fn is_hex(value: &str, len: usize) -> bool {

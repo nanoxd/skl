@@ -5,15 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::json;
 
-use crate::{
-    doctor::Diagnostic,
-    json,
-    lock::Lock,
-    manifest::{self, Origin},
-    paths::Paths,
-    profile::Active,
-    repositories,
-};
+use crate::doctor::Diagnostic;
+use crate::json;
+use crate::lock::Lock;
+use crate::manifest::{self, Origin};
+use crate::paths::{Paths, is_hex};
+use crate::profile::Active;
+use crate::repositories;
 
 #[derive(Debug)]
 pub struct Problems {
@@ -51,17 +49,17 @@ impl Problems {
         message: String,
         remedy: &'static str,
     ) {
-        self.diagnostics.push(Diagnostic {
+        self.diagnostics.push(Diagnostic::new(
             code,
-            skill: name.map(String::from),
-            path: Some(self.path.clone()),
+            name,
+            Some(self.path.clone()),
             message,
             remedy,
-        });
+        ));
     }
 
     fn hex(&mut self, code: &'static str, name: &str, field: String, value: &str, length: usize) {
-        if value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if is_hex(value, length) {
             return;
         }
         let actual = if value.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -72,8 +70,12 @@ impl Problems {
                 value.chars().count()
             )
         };
-        self.push(code, Some(name), format!("{field} expected {length} hexadecimal characters, {actual}"),
-            "Restore a known-good skills.lock from version control before syncing. Do not guess missing digits.");
+        self.push(
+            code,
+            Some(name),
+            format!("{field} expected {length} hexadecimal characters, {actual}"),
+            "Restore a known-good skills.lock from version control before syncing. Do not guess missing digits.",
+        );
     }
 
     pub fn commit(&mut self, table: &str, name: &str, value: &str) {
@@ -124,7 +126,15 @@ pub fn validate(
             "lock version 4 requires plugin pins and plugin pins require version 4".into(),
         );
     }
-    for alias in repositories::pending(paths, manifest, &lock.repositories, active)? {
+    check_sources(active, manifest, lock, &mut out);
+    check_skills_and_commands(active, manifest, lock, &mut out);
+    check_plugins(active, manifest, lock, &mut out);
+    crate::export::append(paths, manifest, &lock.commands, &Default::default())?;
+    Ok(out)
+}
+
+fn check_sources(active: &Active, manifest: &manifest::Manifest, lock: &Lock, out: &mut Problems) {
+    for alias in repositories::pending(manifest, &lock.repositories, active) {
         out.drift(
             None,
             format!("source `{alias}` wildcard coverage is out of date or missing"),
@@ -143,23 +153,6 @@ pub fn validate(
             );
         }
     }
-    for skill in manifest.skills.iter().filter(|s| s.enabled(active)) {
-        let name = &skill.name;
-        let matches = match &skill.origin {
-            Origin::Git(origin) => lock.skills.get(name).is_some_and(|e| e.matches(origin)),
-            Origin::Command(origin) => lock
-                .commands
-                .get(name)
-                .is_some_and(|e| e.repository.is_none() && e.producer == *origin),
-            _ => continue,
-        };
-        if !matches {
-            out.drift(
-                Some(name),
-                format!("skills.lock is out of date for {name} (missing or stale pin)"),
-            );
-        }
-    }
     for (alias, app) in manifest.apps.iter().filter(|(_, app)| app.enabled(active)) {
         for name in app.locked_names(alias, lock) {
             if !lock
@@ -174,12 +167,33 @@ pub fn validate(
             }
         }
     }
+}
+
+fn check_skills_and_commands(
+    active: &Active,
+    manifest: &manifest::Manifest,
+    lock: &Lock,
+    out: &mut Problems,
+) {
+    for skill in manifest.skills.iter().filter(|s| s.enabled(active)) {
+        let name = &skill.name;
+        let matches = match &skill.origin {
+            Origin::Git(origin) => lock.skills.get(name).is_some_and(|e| e.matches(origin)),
+            Origin::Command(origin) => lock
+                .commands
+                .get(name)
+                .is_some_and(|e| e.repository.is_none() && e.producer == *origin),
+            Origin::App(_) | Origin::Local(_) | Origin::OptionalLocal(_) => continue,
+        };
+        if !matches {
+            out.drift(
+                Some(name),
+                format!("skills.lock is out of date for {name} (missing or stale pin)"),
+            );
+        }
+    }
     for name in lock.skills.keys() {
-        if !manifest
-            .skills
-            .iter()
-            .any(|s| s.name == *name && (!s.enabled(active) || matches!(s.origin, Origin::Git(_))))
-        {
+        if !manifest.keeps_git_pin(name, active) {
             out.drift(Some(name), format!("unused Git pin for `{name}`"));
         }
     }
@@ -198,6 +212,9 @@ pub fn validate(
             out.drift(Some(name), format!("unused snapshot for `{name}`"));
         }
     }
+}
+
+fn check_plugins(active: &Active, manifest: &manifest::Manifest, lock: &Lock, out: &mut Problems) {
     for plugin in manifest.plugins.iter().filter(|p| p.enabled(active)) {
         if !lock
             .plugins
@@ -215,8 +232,6 @@ pub fn validate(
             out.drift(Some(name), format!("unused plugin pin for `{name}`"));
         }
     }
-    crate::export::append(paths, manifest, &lock.commands, &Default::default())?;
-    Ok(out)
 }
 
 pub fn run(paths: &Paths, active: &Active, as_json: bool) -> Result<bool> {
@@ -225,13 +240,13 @@ pub fn run(paths: &Paths, active: &Active, as_json: bool) -> Result<bool> {
     let out = validate(paths, active, &mut manifest, &lock)?;
     let ok = out.diagnostics.is_empty();
     if as_json {
-        json::emit(
+        return json::health(
             "lock check",
-            if ok { "ok" } else { "unhealthy" },
             json!({"active_profiles": active.names, "os": std::env::consts::OS}),
-            json::diagnostics(&out.diagnostics)?,
-        )?;
-    } else if ok {
+            &out.diagnostics,
+        );
+    }
+    if ok {
         println!("Lockfile covers the active manifest.");
     } else {
         eprintln!("{out}");

@@ -1,34 +1,83 @@
 //! Opt-in, offline verification of cached skill contents. No installation writes.
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    doctor::Diagnostic,
-    export,
-    git::{self, Git},
-    lock::Lock,
-    manifest::{self, Origin},
-    paths::Paths,
-    profile::Active,
-    repositories, sync,
-};
+use crate::doctor::Diagnostic;
+use crate::export;
+use crate::git::Git;
+use crate::lock::Lock;
+use crate::manifest::{self, Origin};
+use crate::paths::{Paths, is_valid_subdir};
+use crate::plugins::Harness;
+use crate::profile::Active;
+use crate::repositories;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceKind {
+    Git,
+    Command,
+    App,
+    Local,
+    Plugin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Verified,
+    Drift,
+    Unavailable,
+    Skipped,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "verified",
+            Self::Drift => "drift",
+            Self::Unavailable => "unavailable",
+            Self::Skipped => "skipped",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ChangeKind {
+    Added,
+    Deleted,
+    Changed,
+    DigestChanged,
+}
+
+impl fmt::Display for ChangeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+            Self::Changed => "changed",
+            Self::DigestChanged => "digest-changed",
+        })
+    }
+}
 
 #[derive(Serialize)]
 struct Observation {
     name: String,
-    source_kind: &'static str,
-    /// For a plugin, the agents that install this copy.
+    source_kind: SourceKind,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    agents: Vec<String>,
-    status: &'static str,
+    agents: Vec<Harness>,
+    status: Status,
     path: Option<PathBuf>,
     message: String,
     changes: Vec<Change>,
@@ -37,233 +86,223 @@ struct Observation {
 #[derive(Serialize)]
 struct Change {
     path: PathBuf,
-    kind: &'static str,
+    kind: ChangeKind,
+}
+
+impl Observation {
+    fn diagnostic(&self) -> Option<Diagnostic> {
+        let code = match self.status {
+            Status::Drift => "content-drift",
+            Status::Unavailable => "baseline-unavailable",
+            Status::Verified | Status::Skipped => return None,
+        };
+        let remedy = if self.source_kind == SourceKind::Plugin {
+            "Inspect the reported content; restore the cache from a trusted copy or move the affected plugin directory aside and run skl sync. Verification never repairs files."
+        } else {
+            "Inspect the reported content; restore the cache from a trusted copy or move the affected skill directory aside and run skl sync. Verification never repairs files."
+        };
+        Some(Diagnostic::new(
+            code,
+            Some(&self.name),
+            self.path.clone(),
+            self.message.clone(),
+            remedy,
+        ))
+    }
+
+    fn record_result(&mut self, result: Result<Vec<Change>>, skip_on_err: bool) {
+        match result {
+            Ok(changes) if changes.is_empty() => {
+                self.status = Status::Verified;
+                self.message = "cached content matches the pinned baseline".into();
+            }
+            Ok(changes) => {
+                self.status = Status::Drift;
+                self.message = "cached content differs from the pinned baseline".into();
+                self.changes = changes;
+            }
+            Err(error) => {
+                self.status = if skip_on_err {
+                    Status::Skipped
+                } else {
+                    Status::Unavailable
+                };
+                self.message = format!("{error:#}");
+            }
+        }
+    }
 }
 
 pub fn run(paths: &Paths, active: &Active, names: &[String], json_output: bool) -> Result<bool> {
-    let mut manifest = manifest::load(paths)?;
-    let lock = Lock::load(&paths.lock())?;
-    repositories::append(paths, &mut manifest, &lock.repositories)?;
-    let explicit: BTreeSet<_> = manifest.skills.iter().map(|s| s.name.clone()).collect();
-    export::append(paths, &mut manifest, &lock.commands, &Default::default())?;
+    let mut loaded = manifest::Loaded::open(paths)?;
     for name in names {
         manifest::validate_name(name)?;
         ensure!(
-            manifest.skills.iter().any(|s| s.name == *name)
-                || manifest.plugins.iter().any(|p| p.name == *name),
+            loaded.manifest.skills.iter().any(|s| s.name == *name)
+                || loaded.manifest.plugins.iter().any(|p| p.name == *name),
             "unknown skill or plugin `{name}`"
         );
     }
     let mut diagnostics = Vec::new();
     if names.is_empty() {
-        for alias in repositories::pending(paths, &manifest, &lock.repositories, active)? {
-            diagnostics.push(Diagnostic {
-                code: "baseline-unavailable",
-                skill: None,
-                path: Some(std::path::absolute(paths.lock())?),
-                message: format!("source `{alias}` has missing or stale wildcard coverage"),
-                remedy: "Run skl sync to populate the pinned baseline, then verify again.",
-            });
+        for alias in repositories::pending(&loaded.manifest, &loaded.lock.repositories, active) {
+            diagnostics.push(Diagnostic::new(
+                "baseline-unavailable",
+                None,
+                Some(std::path::absolute(paths.lock())?),
+                format!("source `{alias}` has missing or stale wildcard coverage"),
+                "Run skl sync to populate the pinned baseline, then verify again.",
+            ));
         }
     }
     let git = Git::new(paths.repos());
     let mut observations = Vec::new();
-    manifest.skills.sort_by(|a, b| a.name.cmp(&b.name));
-    for skill in &manifest.skills {
+    loaded.manifest.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    for skill in &loaded.manifest.skills {
         if !names.is_empty() && !names.contains(&skill.name) {
             continue;
         }
-        let kind = match &skill.origin {
-            Origin::Git(_) => "git",
-            Origin::Command(_) => "command",
-            Origin::Local(_) if !explicit.contains(&skill.name) => "app",
-            Origin::Local(_) | Origin::OptionalLocal(_) => "local",
-        };
-        let mut observation = Observation {
-            name: skill.name.clone(),
-            source_kind: kind,
-            agents: Vec::new(),
-            status: "skipped",
-            path: None,
-            message: "disabled for the active profiles or operating system".into(),
-            changes: Vec::new(),
-        };
-        if skill.enabled(active) {
-            let verified = (|| -> Result<Vec<Change>> {
-                match &skill.origin {
-                    Origin::Command(origin) => {
-                        let entry = lock
-                            .commands
-                            .get(&skill.name)
-                            .filter(|e| e.producer == *origin)
-                            .context("no matching command snapshot")?;
-                        let target = crate::app::skill_dir(paths, &skill.name, entry);
-                        observation.path = Some(std::path::absolute(&target)?);
-                        ensure_directory_chain(&paths.store(), &target)?;
-                        ensure!(
-                            export::content_digest(&target)? == entry.snapshot.digest,
-                            "command snapshot digest mismatch"
-                        );
-                        Ok(Vec::new())
-                    }
-                    Origin::Git(origin) => {
-                        let entry = lock
-                            .skills
-                            .get(&skill.name)
-                            .filter(|entry| entry.matches(origin))
-                            .context("no matching locked Git baseline")?;
-                        ensure!(
-                            !entry.subdir.starts_with('/')
-                                && (entry.subdir.is_empty()
-                                    || entry
-                                        .subdir
-                                        .split('/')
-                                        .all(|p| !matches!(p, "" | "." | ".."))),
-                            "invalid locked skill directory"
-                        );
-                        let target = paths
-                            .store()
-                            .join(git::cache_key(&origin.repo.url))
-                            .join(&entry.commit)
-                            .join(sync::store_name(&entry.subdir));
-                        observation.path = Some(std::path::absolute(&target)?);
-                        // Keep baseline exports outside persistent data, even when data doesn't exist.
-                        let temporary = tempfile::tempdir()?;
-                        let baseline = temporary.path().join("baseline");
-                        git.export_cached(
-                            &origin.repo.url,
-                            &entry.commit,
-                            &entry.subdir,
-                            &baseline,
-                        )
-                        .context(
-                            "locked Git baseline is unavailable in the existing repository cache",
-                        )?;
-                        let expected = tree(&baseline)?;
-                        ensure_directory_chain(&paths.store(), &target)?;
-                        compare(&expected, &tree(&target)?)
-                    }
-                    Origin::Local(target) if kind == "app" => {
-                        observation.path = Some(std::path::absolute(target)?);
-                        let entry = export::member(&lock, &skill.name)
-                            .context("no locked app snapshot digest")?;
-                        ensure_directory_chain(&paths.store(), target)?;
-                        let digest = export::content_digest(target)?;
-                        Ok(if digest == entry.snapshot.digest {
-                            Vec::new()
-                        } else {
-                            vec![Change {
-                                path: PathBuf::from("."),
-                                kind: "digest-changed",
-                            }]
-                        })
-                    }
-                    Origin::Local(_) | Origin::OptionalLocal(_) => {
-                        bail!("local skills have no pinned content baseline");
-                    }
-                }
-            })();
-            match verified {
-                Ok(changes) => {
-                    observation.status = if changes.is_empty() {
-                        "verified"
-                    } else {
-                        "drift"
-                    };
-                    observation.message = if changes.is_empty() {
-                        "cached content matches the pinned baseline"
-                    } else {
-                        "cached content differs from the pinned baseline"
-                    }
-                    .into();
-                    observation.changes = changes;
-                }
-                Err(error) => {
-                    observation.status = if kind == "local" {
-                        "skipped"
-                    } else {
-                        "unavailable"
-                    };
-                    observation.message = format!("{error:#}");
-                }
-            }
-        }
-        if matches!(observation.status, "drift" | "unavailable") {
-            diagnostics.push(Diagnostic {
-                code: if observation.status == "drift" { "content-drift" } else { "baseline-unavailable" },
-                skill: Some(skill.name.clone()),
-                path: observation.path.clone(),
-                message: observation.message.clone(),
-                remedy: "Inspect the reported content; restore the cache from a trusted copy or move the affected skill directory aside and run skl sync. Verification never repairs files.",
-            });
-        }
-        observations.push(observation);
+        let obs = verify_skill(paths, active, &git, &loaded.lock, skill)?;
+        diagnostics.extend(obs.diagnostic());
+        observations.push(obs);
     }
     let state = crate::plugins::State::load(paths)?;
-    manifest.plugins.sort_by(|a, b| a.name.cmp(&b.name));
-    for plugin in &manifest.plugins {
+    loaded.manifest.plugins.sort_by(|a, b| a.name.cmp(&b.name));
+    for plugin in &loaded.manifest.plugins {
         if !names.is_empty() && !names.contains(&plugin.name) {
             continue;
         }
-        for mut observation in verify_plugin(paths, active, &git, &lock, &state, plugin)? {
-            if matches!(observation.status, "drift" | "unavailable") {
-                diagnostics.push(Diagnostic {
-                    code: if observation.status == "drift" {
-                        "content-drift"
-                    } else {
-                        "baseline-unavailable"
-                    },
-                    skill: Some(plugin.name.clone()),
-                    path: observation.path.clone(),
-                    message: observation.message.clone(),
-                    remedy: "Inspect the reported content; restore the cache from a trusted copy or move the affected plugin directory aside and run skl sync. Verification never repairs files.",
-                });
-            }
-            observation.name = plugin.name.clone();
-            observations.push(observation);
+        for obs in verify_plugin(paths, active, &git, &loaded.lock, &state, plugin)? {
+            diagnostics.extend(obs.diagnostic());
+            observations.push(obs);
         }
     }
-    let healthy = diagnostics.is_empty();
     if json_output {
-        let observations = serde_json::to_value(observations)?;
-        crate::json::emit(
+        return crate::json::health(
             "verify",
-            if healthy { "ok" } else { "unhealthy" },
             json!({
-                "skills": observations, "active_profiles": active.names, "profile_source": active.from.to_string(),
+                "skills": serde_json::to_value(observations)?,
+                "active_profiles": active.names,
+                "profile_source": active.from.to_string(),
             }),
-            crate::json::diagnostics(&diagnostics)?,
-        )?;
-    } else {
-        for observation in observations {
-            let location = observation
-                .path
-                .as_ref()
-                .map(|p| format!(" ({})", paths.tilde(p)))
-                .unwrap_or_default();
-            let agents = if observation.agents.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", observation.agents.join(", "))
-            };
-            println!(
-                "{}: {}{agents}{}: {}",
-                observation.status, observation.name, location, observation.message
-            );
-            for change in observation.changes {
-                println!("  {}: {}", change.kind, change.path.display());
-            }
-        }
-        for diagnostic in diagnostics.iter().filter(|d| d.skill.is_none()) {
-            println!("{}: {}", diagnostic.code, diagnostic.message);
-        }
+            &diagnostics,
+        );
     }
-    Ok(healthy)
+    print_observations(paths, observations, &diagnostics);
+    Ok(diagnostics.is_empty())
 }
 
-/// Compares a plugin's store folders, and Cursor's copies of them, with the locked
-/// commit. Claude Code reads the store folder in place; Codex keeps its own copy,
-/// which skl can't see.
+fn verify_skill(
+    paths: &Paths,
+    active: &Active,
+    git: &Git,
+    lock: &Lock,
+    skill: &manifest::Skill,
+) -> Result<Observation> {
+    let kind = match &skill.origin {
+        Origin::Git(_) => SourceKind::Git,
+        Origin::Command(_) => SourceKind::Command,
+        Origin::App(_) => SourceKind::App,
+        Origin::Local(_) | Origin::OptionalLocal(_) => SourceKind::Local,
+    };
+    let mut obs = Observation {
+        name: skill.name.clone(),
+        source_kind: kind,
+        agents: Vec::new(),
+        status: Status::Skipped,
+        path: None,
+        message: "disabled for the active profiles or operating system".into(),
+        changes: Vec::new(),
+    };
+    if !skill.enabled(active) {
+        return Ok(obs);
+    }
+    let verified = match &skill.origin {
+        Origin::Command(origin) => (|| -> Result<Vec<Change>> {
+            let entry = lock
+                .commands
+                .get(&skill.name)
+                .filter(|e| e.producer == *origin)
+                .context("no matching command snapshot")?;
+            let target = crate::app::skill_dir(paths, &skill.name, entry);
+            obs.path = Some(std::path::absolute(&target)?);
+            ensure_directory_chain(&paths.store(), &target)?;
+            ensure!(
+                export::content_digest(&target)? == entry.snapshot.digest,
+                "command snapshot digest mismatch"
+            );
+            Ok(Vec::new())
+        })(),
+        Origin::Git(origin) => (|| -> Result<Vec<Change>> {
+            let entry = lock
+                .skills
+                .get(&skill.name)
+                .filter(|entry| entry.matches(origin))
+                .context("no matching locked Git baseline")?;
+            ensure!(
+                is_valid_subdir(&entry.subdir),
+                "invalid locked skill directory"
+            );
+            let target = paths.store_dir(&origin.repo.url, &entry.commit, &entry.subdir);
+            obs.path = Some(std::path::absolute(&target)?);
+            let temporary = tempfile::tempdir()?;
+            let baseline = temporary.path().join("baseline");
+            git.export_cached(&origin.repo.url, &entry.commit, &entry.subdir, &baseline)
+                .context("locked Git baseline is unavailable in the existing repository cache")?;
+            let expected = tree(&baseline)?;
+            ensure_directory_chain(&paths.store(), &target)?;
+            Ok(compare(&expected, &tree(&target)?))
+        })(),
+        Origin::App(target) => (|| -> Result<Vec<Change>> {
+            obs.path = Some(std::path::absolute(target)?);
+            let entry =
+                export::member(lock, &skill.name).context("no locked app snapshot digest")?;
+            ensure_directory_chain(&paths.store(), target)?;
+            Ok(
+                if export::content_digest(target)? == entry.snapshot.digest {
+                    Vec::new()
+                } else {
+                    vec![Change {
+                        path: PathBuf::from("."),
+                        kind: ChangeKind::DigestChanged,
+                    }]
+                },
+            )
+        })(),
+        Origin::Local(_) | Origin::OptionalLocal(_) => Err(anyhow::anyhow!(
+            "local skills have no pinned content baseline"
+        )),
+    };
+    obs.record_result(verified, kind == SourceKind::Local);
+    Ok(obs)
+}
+
+fn print_observations(paths: &Paths, observations: Vec<Observation>, diagnostics: &[Diagnostic]) {
+    for obs in observations {
+        let location = obs
+            .path
+            .as_ref()
+            .map(|p| format!(" ({})", paths.tilde(p)))
+            .unwrap_or_default();
+        let agents = if obs.agents.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<_> = obs.agents.iter().map(|a| a.id()).collect();
+            format!(" [{}]", names.join(", "))
+        };
+        println!(
+            "{}: {}{agents}{location}: {}",
+            obs.status, obs.name, obs.message
+        );
+        for change in obs.changes {
+            println!("  {}: {}", change.kind, change.path.display());
+        }
+    }
+    for diagnostic in diagnostics.iter().filter(|d| d.skill.is_none()) {
+        println!("{}: {}", diagnostic.code, diagnostic.message);
+    }
+}
+
 fn verify_plugin(
     paths: &Paths,
     active: &Active,
@@ -272,9 +311,9 @@ fn verify_plugin(
     state: &crate::plugins::State,
     plugin: &crate::plugins::Plugin,
 ) -> Result<Vec<Observation>> {
-    let observation = |agents: Vec<String>, status, path, message: String| Observation {
+    let make = |agents: Vec<Harness>, status, path, message: String| Observation {
         name: plugin.name.clone(),
-        source_kind: "plugin",
+        source_kind: SourceKind::Plugin,
         agents,
         status,
         path,
@@ -282,53 +321,54 @@ fn verify_plugin(
         changes: Vec::new(),
     };
     if !plugin.enabled(active) {
-        return Ok(vec![observation(
+        return Ok(vec![make(
             Vec::new(),
-            "skipped",
+            Status::Skipped,
             None,
             "disabled for the active profiles or operating system".into(),
         )]);
     }
     let Some(entry) = lock.plugins.get(&plugin.name).filter(|e| e.matches(plugin)) else {
-        return Ok(vec![observation(
+        return Ok(vec![make(
             Vec::new(),
-            "unavailable",
+            Status::Unavailable,
             None,
             "no matching locked Git baseline".into(),
         )]);
     };
-    // Folders shared by several agents are checked once.
-    let mut folders: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for harness in &plugin.targets.agents {
+    let mut folders: BTreeMap<&str, Vec<Harness>> = BTreeMap::new();
+    for &harness in &plugin.targets.agents {
         if let Some(dir) = entry.subdirs.get(harness.id()) {
-            folders.entry(dir).or_default().push(harness.id().into());
+            folders.entry(dir).or_default().push(harness);
         }
     }
     let mut out = Vec::new();
     for (dir, agents) in folders {
-        let target = crate::plugins::store_dir(paths, &plugin.repo.url, &entry.commit, dir);
-        let mut copies = Vec::new();
-        if agents.iter().any(|a| a == "cursor")
-            && let Some(record) = state
-                .get("cursor", &plugin.name)
-                .filter(|r| r.target == target)
-        {
-            copies.push(crate::plugins::local_dir(paths).join(&record.id));
-        }
+        let target = paths.store_dir(&plugin.repo.url, &entry.commit, dir);
+        let cursor_copy = agents
+            .contains(&Harness::Cursor)
+            .then(|| {
+                state
+                    .get(Harness::Cursor, &plugin.name)
+                    .filter(|r| r.target == target)
+                    .map(|r| crate::plugins::local_dir(paths).join(&r.id))
+            })
+            .flatten();
         let temporary = tempfile::tempdir()?;
         let baseline = temporary.path().join("baseline");
         let expected = git
             .export_cached(&plugin.repo.url, &entry.commit, dir, &baseline)
             .context("locked Git baseline is unavailable in the existing repository cache")
             .and_then(|()| tree(&baseline));
-        for (path, agents, in_store) in std::iter::once((target, agents.clone(), true)).chain(
-            copies
+        let targets = std::iter::once((target, agents, true)).chain(
+            cursor_copy
                 .into_iter()
-                .map(|c| (c, vec!["cursor".to_owned()], false)),
-        ) {
-            let mut item = observation(
+                .map(|c| (c, vec![Harness::Cursor], false)),
+        );
+        for (path, agents, in_store) in targets {
+            let mut item = make(
                 agents,
-                "verified",
+                Status::Verified,
                 Some(std::path::absolute(&path)?),
                 String::new(),
             );
@@ -345,30 +385,15 @@ fn verify_plugin(
                             path.display()
                         );
                     }
-                    compare(expected, &tree(&path)?)
+                    Ok(compare(expected, &tree(&path)?))
                 });
-            match result {
-                Ok(changes) if changes.is_empty() => {
-                    item.message = "cached content matches the pinned baseline".into();
-                }
-                Ok(changes) => {
-                    item.status = "drift";
-                    item.message = "cached content differs from the pinned baseline".into();
-                    item.changes = changes;
-                }
-                Err(error) => {
-                    item.status = "unavailable";
-                    item.message = format!("{error:#}");
-                }
-            }
+            item.record_result(result, false);
             out.push(item);
         }
     }
     Ok(out)
 }
 
-/// Reject redirects at the skill root or any store ancestor. Recursion below never
-/// follows symlinks: links are values to compare, not directories to descend into.
 fn ensure_directory_chain(store: &Path, target: &Path) -> Result<()> {
     let relative = target.strip_prefix(store)?;
     let mut path = store.to_path_buf();
@@ -392,7 +417,7 @@ fn ensure_directory_chain(store: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 enum Node {
     Directory,
     File { digest: Vec<u8>, executable: u32 },
@@ -418,7 +443,9 @@ fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Node>> {
                     if read == 0 {
                         break;
                     }
-                    hash.update(&buffer[..read]);
+                    if let Some(chunk) = buffer.get(..read) {
+                        hash.update(chunk);
+                    }
                 }
                 Node::File {
                     digest: hash.finalize().to_vec(),
@@ -439,25 +466,25 @@ fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Node>> {
     Ok(out)
 }
 
-fn compare(
-    expected: &BTreeMap<PathBuf, Node>,
-    actual: &BTreeMap<PathBuf, Node>,
-) -> Result<Vec<Change>> {
-    let names: BTreeSet<_> = expected.keys().chain(actual.keys()).collect();
-    let mut changes = Vec::new();
-    for path in names {
-        let kind = match (expected.get(path), actual.get(path)) {
-            (None, Some(_)) => "added",
-            (Some(_), None) => "deleted",
-            (Some(left), Some(right)) if left != right => "changed",
-            _ => continue,
-        };
-        changes.push(Change {
-            path: path.clone(),
-            kind,
-        });
-    }
-    Ok(changes)
+fn compare(expected: &BTreeMap<PathBuf, Node>, actual: &BTreeMap<PathBuf, Node>) -> Vec<Change> {
+    expected
+        .keys()
+        .chain(actual.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|path| {
+            let kind = match (expected.get(path), actual.get(path)) {
+                (None, Some(_)) => ChangeKind::Added,
+                (Some(_), None) => ChangeKind::Deleted,
+                (Some(left), Some(right)) if left != right => ChangeKind::Changed,
+                _ => return None,
+            };
+            Some(Change {
+                path: path.clone(),
+                kind,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -469,7 +496,7 @@ mod tests {
     fn non_utf8_change_paths_return_serialization_errors() {
         let change = Change {
             path: PathBuf::from(std::ffi::OsString::from_vec(b"invalid-\xff".to_vec())),
-            kind: "added",
+            kind: ChangeKind::Added,
         };
         assert!(serde_json::to_value(change).is_err());
     }

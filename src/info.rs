@@ -1,5 +1,6 @@
 //! Read-only inspection: collecting a report never resolves or exports a source.
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -7,22 +8,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{
-    export, git,
-    lock::Lock,
-    manifest::{self, Origin},
-    paths::Paths,
-    profile::Active,
-    sync,
-};
+use crate::export;
+use crate::lock::Lock;
+use crate::manifest::{self, Origin, Os};
+use crate::paths::{self, Paths, display_dir};
+use crate::profile::Active;
+use crate::sync;
 
 /// Selection fields in both skill and plugin inspection reports.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct Selection {
     profiles: Vec<String>,
     active_profiles: Vec<String>,
     profile_source: String,
-    os: Vec<String>,
+    os: Vec<Os>,
     pub enabled: bool,
     exclusions: Vec<String>,
 }
@@ -37,7 +36,7 @@ impl Selection {
             exclusions.push(format!(
                 "OS {} is outside [{}]",
                 std::env::consts::OS,
-                os.join(", ")
+                manifest::join_os(&os)
             ));
         }
         if !active.includes(&profiles) {
@@ -46,7 +45,6 @@ impl Selection {
                 profiles.join(", ")
             ));
         }
-
         Self {
             profiles,
             active_profiles: active.names.clone(),
@@ -58,24 +56,13 @@ impl Selection {
     }
 
     pub fn print(&self, unmanaged: bool) {
+        let or_default = |s: String, empty: &str| if s.is_empty() { empty.into() } else { s };
         println!(
             "Profiles: {}\nActive profiles: {} ({})\nOS: {} (current: {})",
-            if self.profiles.is_empty() {
-                "all".into()
-            } else {
-                self.profiles.join(", ")
-            },
-            if self.active_profiles.is_empty() {
-                "none".into()
-            } else {
-                self.active_profiles.join(", ")
-            },
+            or_default(self.profiles.join(", "), "all"),
+            or_default(self.active_profiles.join(", "), "none"),
             self.profile_source,
-            if self.os.is_empty() {
-                "all".into()
-            } else {
-                self.os.join(", ")
-            },
+            or_default(manifest::join_os(&self.os), "all"),
             std::env::consts::OS
         );
         println!(
@@ -91,16 +78,37 @@ impl Selection {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    #[default]
+    Unmanaged,
+    Git,
+    Local,
+    Command,
+    App,
+}
+
+impl fmt::Display for OriginKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unmanaged => "unmanaged",
+            Self::Git => "git",
+            Self::Local => "local",
+            Self::Command => "command",
+            Self::App => "app",
+        })
+    }
+}
+
+#[derive(Default, Serialize)]
 pub struct Report {
     pub name: String,
     pub manifest: PathBuf,
-    pub origin: String,
-    /// A Git skill's source, or the declared source an app member came from.
+    pub origin: OriginKind,
     pub source: Option<String>,
     pub git_ref: Option<String>,
     pub subdir: Option<String>,
-    /// The declared source's `subdir` that name lookups stay beneath.
     #[serde(skip)]
     pub scope: Option<String>,
     pub locked: Option<crate::lock::LockedSkill>,
@@ -134,8 +142,8 @@ pub enum LinkStatus {
     LocalSource,
 }
 
-impl std::fmt::Display for LinkStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LinkStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Missing => "missing",
             Self::Unmanaged => "unmanaged",
@@ -145,6 +153,66 @@ impl std::fmt::Display for LinkStatus {
             Self::LocalSource => "local source (direct)",
         })
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnmanagedKind {
+    Symlink,
+    Directory,
+    File,
+}
+
+#[derive(Serialize)]
+pub struct UnmanagedEntry {
+    pub agent: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: UnmanagedKind,
+    pub target: Option<PathBuf>,
+}
+
+pub fn collect_unmanaged(
+    manifest: &manifest::Manifest,
+    owned: &BTreeMap<PathBuf, PathBuf>,
+) -> Vec<UnmanagedEntry> {
+    let mut seen = BTreeSet::new();
+    let mut unmanaged = Vec::new();
+    for agent in manifest.all_agents() {
+        if !seen.insert(agent.dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&agent.dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let name = paths::file_name(&path);
+            if name.starts_with('.') {
+                continue;
+            }
+            let target = fs::read_link(&path).ok();
+            if target.is_some() && owned.get(&path) == target.as_ref() {
+                continue;
+            }
+            let kind = if target.is_some() {
+                UnmanagedKind::Symlink
+            } else if path.is_dir() {
+                UnmanagedKind::Directory
+            } else {
+                UnmanagedKind::File
+            };
+            unmanaged.push(UnmanagedEntry {
+                agent: agent.id.clone(),
+                name,
+                path,
+                kind,
+                target,
+            });
+        }
+    }
+    unmanaged
 }
 
 fn has_skill(path: &Path, local_source: bool) -> bool {
@@ -195,131 +263,56 @@ fn inspect(
     })
 }
 
-/// The report for a plugin entry, which `info` shows before any skill of that name,
-/// as `update` and `remove` also take a plugin name first.
-pub fn plugin(
-    paths: &Paths,
-    active: &Active,
-    name: &str,
-) -> Result<Option<crate::plugins::Report>> {
-    if !paths.manifest().try_exists()? {
-        return Ok(None);
-    }
-    let manifest = manifest::load(paths)?;
-    let Some(plugin) = manifest.plugins.iter().find(|p| p.name == name) else {
-        return Ok(None);
-    };
-    let lock = Lock::load(&paths.lock())?;
-    let state = crate::plugins::State::load(paths)?;
-    crate::plugins::report(paths, active, plugin, &lock, &state).map(Some)
-}
-
-pub fn collect(paths: &Paths, active: &Active, name: &str) -> Result<Report> {
-    manifest::validate_name(name)?;
-    let mut manifest = if paths.manifest().try_exists()? {
+pub fn run(paths: &Paths, active: &Active, name: &str, json: bool) -> Result<bool> {
+    let manifest = if paths.manifest().try_exists()? {
         manifest::load(paths)?
     } else {
         manifest::parse("", paths)?
     };
-    let lock = Lock::load(&paths.lock())?;
-    crate::repositories::append(paths, &mut manifest, &lock.repositories)?;
-    let explicit = manifest.skills.iter().any(|s| s.name == name);
-    export::append(paths, &mut manifest, &lock.commands, &Default::default())?;
-    let records = sync::owned_links(paths)?;
-    collect_loaded(paths, active, name, &manifest, &lock, &records, explicit)
+    let data = if let Some(plugin) = manifest.plugins.iter().find(|p| p.name == name) {
+        let lock = Lock::load(&paths.lock())?;
+        let state = crate::plugins::State::load(paths)?;
+        let report = crate::plugins::report(paths, active, plugin, &lock, &state)?;
+        if !json {
+            report.print(paths);
+            return Ok(true);
+        }
+        crate::json::plugin_value(report)?
+    } else {
+        manifest::validate_name(name)?;
+        let loaded = manifest::Loaded::expand(paths, manifest)?;
+        let report = collect_loaded(paths, active, name, &loaded, &sync::owned_links(paths)?)?;
+        if !json {
+            report.print(paths);
+            return Ok(true);
+        }
+        crate::json::report_value(report)?
+    };
+    crate::json::emit("info", "ok", data, serde_json::json!([]))?;
+    Ok(true)
 }
 
 pub(crate) fn collect_loaded(
     paths: &Paths,
     active: &Active,
     name: &str,
-    manifest: &manifest::Manifest,
-    lock: &Lock,
+    loaded: &manifest::Loaded,
     records: &BTreeMap<PathBuf, PathBuf>,
-    explicit: bool,
 ) -> Result<Report> {
+    let manifest::Loaded { manifest, lock } = loaded;
     let skill = manifest.skills.iter().find(|s| s.name == name);
     let mut report = Report {
         name: name.into(),
         manifest: paths.manifest(),
-        origin: "unmanaged".into(),
-        source: None,
-        git_ref: None,
-        subdir: None,
-        scope: None,
-        locked: None,
-        lock_matches: false,
-        command: None,
-        content_path: None,
-        content_available: false,
         selection: Selection::new(active, skill.map(|s| &s.targets)),
-        agents: vec![],
-        links: vec![],
+        ..Report::default()
     };
     let mut destinations = BTreeSet::new();
     if let Some(skill) = skill {
-        report.agents = skill.targets.agents.iter().map(|a| a.id.clone()).collect();
+        populate_origin(paths, lock, skill, &mut report)?;
         destinations.extend(skill.targets.agents.iter().map(|a| a.dir.join(name)));
-        if !explicit {
-            report.origin = "app".into();
-            report.command = export::member(lock, name).cloned();
-            // The lock knows the exporting source; otherwise use the selection.
-            report.source = report
-                .command
-                .as_ref()
-                .and_then(|e| e.repository.clone())
-                .or_else(|| {
-                    let mut apps = manifest.apps.iter();
-                    apps.find(|(_, app)| app.selects(name))
-                        .map(|(alias, _)| alias.clone())
-                });
-            report.content_path = report
-                .command
-                .as_ref()
-                .map(|e| export::stored(paths, name, e));
-        } else {
-            match &skill.origin {
-                Origin::Local(dir) | Origin::OptionalLocal(dir) => {
-                    report.origin = "local".into();
-                    report.content_path = Some(dir.clone());
-                }
-                Origin::Command(origin) => {
-                    report.origin = "command".into();
-                    report.command = lock.commands.get(name).cloned();
-                    if let Some(entry) = lock.commands.get(name) {
-                        report.lock_matches = entry.producer == *origin;
-                        report.content_path = Some(crate::app::skill_dir(paths, name, entry));
-                    }
-                }
-                Origin::Git(origin) => {
-                    report.origin = "git".into();
-                    report.source = Some(origin.repo.source.clone());
-                    report.git_ref = origin.repo.git_ref.clone();
-                    report.subdir = origin.subdir.clone();
-                    report.scope = origin.scope.clone();
-                    report.locked = lock.skills.get(name).cloned();
-                    if let Some(entry) = &report.locked {
-                        report.lock_matches = entry.matches(origin);
-                        let url = manifest::source_url(&entry.source)?;
-                        report.content_path = Some(
-                            paths
-                                .store()
-                                .join(git::cache_key(&url))
-                                .join(&entry.commit)
-                                .join(sync::store_name(&entry.subdir)),
-                        );
-                    }
-                }
-            }
-        }
     }
-    // Include existing copies in every configured destination, and old recorded links
-    // after an agent override changes. A state record alone never proves ownership.
-    for agent in manifest
-        .agents
-        .iter()
-        .chain(manifest.skills.iter().flat_map(|s| &s.targets.agents))
-    {
+    for agent in manifest.all_agents() {
         let path = agent.dir.join(name);
         match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -337,15 +330,16 @@ pub(crate) fn collect_loaded(
             .filter(|p| p.file_name().is_some_and(|n| n == name))
             .cloned(),
     );
+    let is_local = report.origin == OriginKind::Local;
     for path in destinations {
         report.links.push(inspect(
             path,
             records,
             report.content_path.as_deref(),
-            report.origin == "local",
+            is_local,
         )?);
     }
-    if report.origin == "unmanaged" && report.links.is_empty() {
+    if report.origin == OriginKind::Unmanaged && report.links.is_empty() {
         bail!(
             "unknown skill `{name}`: not configured or found in configured agent directories (wildcard source names require a prior sync)"
         );
@@ -353,8 +347,59 @@ pub(crate) fn collect_loaded(
     report.content_available = report
         .content_path
         .as_ref()
-        .is_some_and(|p| has_skill(p, report.origin == "local"));
+        .is_some_and(|p| has_skill(p, is_local));
     Ok(report)
+}
+
+fn populate_origin(
+    paths: &Paths,
+    lock: &Lock,
+    skill: &manifest::Skill,
+    report: &mut Report,
+) -> Result<()> {
+    let name = &skill.name;
+    report.agents = skill.targets.agents.iter().map(|a| a.id.clone()).collect();
+    match &skill.origin {
+        Origin::App(_) => {
+            report.origin = OriginKind::App;
+            report.command = export::member(lock, name).cloned();
+            report.source = report
+                .command
+                .as_ref()
+                .and_then(|e| e.repository.clone())
+                .or_else(|| skill.group.clone());
+            report.content_path = report
+                .command
+                .as_ref()
+                .map(|e| export::stored(paths, name, e));
+        }
+        Origin::Local(dir) | Origin::OptionalLocal(dir) => {
+            report.origin = OriginKind::Local;
+            report.content_path = Some(dir.clone());
+        }
+        Origin::Command(origin) => {
+            report.origin = OriginKind::Command;
+            report.command = lock.commands.get(name).cloned();
+            if let Some(entry) = &report.command {
+                report.lock_matches = entry.producer == *origin;
+                report.content_path = Some(crate::app::skill_dir(paths, name, entry));
+            }
+        }
+        Origin::Git(origin) => {
+            report.origin = OriginKind::Git;
+            report.source = Some(origin.repo.source.clone());
+            report.git_ref = origin.repo.git_ref.clone();
+            report.subdir = origin.subdir.clone();
+            report.scope = origin.scope.clone();
+            report.locked = lock.skills.get(name).cloned();
+            if let Some(entry) = &report.locked {
+                report.lock_matches = entry.matches(origin);
+                let url = manifest::source_url(&entry.source)?;
+                report.content_path = Some(paths.store_dir(&url, &entry.commit, &entry.subdir));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Report {
@@ -368,7 +413,7 @@ impl Report {
         if let Some(source) = &self.source {
             println!("Source: {source}");
         }
-        if self.origin == "git" {
+        if self.origin == OriginKind::Git {
             let subdir = match (&self.subdir, &self.scope) {
                 (Some(subdir), _) => subdir.clone(),
                 (None, Some(scope)) => format!("auto-discover under {scope}"),
@@ -384,11 +429,7 @@ impl Report {
                     entry.commit,
                     entry.source,
                     entry.git_ref.as_deref().unwrap_or("default branch"),
-                    if entry.subdir.is_empty() {
-                        "."
-                    } else {
-                        &entry.subdir
-                    },
+                    display_dir(&entry.subdir),
                     if self.lock_matches {
                         "matches manifest"
                     } else {
@@ -406,7 +447,7 @@ impl Report {
                 entry.snapshot.digest
             );
         }
-        if self.origin == "app" && self.command.is_none() {
+        if self.origin == OriginKind::App && self.command.is_none() {
             println!("App export: not exported");
         }
         if let Some(path) = &self.content_path {
@@ -421,7 +462,7 @@ impl Report {
             );
         }
         println!("Agents: {}", self.agents.join(", "));
-        self.selection.print(self.origin == "unmanaged");
+        self.selection.print(self.origin == OriginKind::Unmanaged);
         for link in &self.links {
             println!("Link: {} — {}", paths.tilde(&link.path), link.status);
             if let Some(target) = &link.target {

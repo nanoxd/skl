@@ -3,17 +3,17 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::git::{self, Git};
-use crate::lock::{CommandSkill, Lock, LockedSkill};
-use crate::manifest::{self, GitOrigin, Origin, Skill};
-use crate::paths::Paths;
+use crate::lock::{CommandSkill, Lock, LockedPlugin, LockedSkill};
+use crate::manifest::{self, GitOrigin, Manifest, Origin};
+use crate::paths::{Paths, file_name, read_optional, short_sha, tree_spec};
+use crate::plugins::{self, Plugin};
 use crate::profile::Active;
 use crate::repositories::Coverage;
 
@@ -35,163 +35,304 @@ pub struct Options {
     pub update: Option<Vec<String>>,
     /// Print the full diff of each changed skill, not just which files changed.
     pub patch: bool,
-    pub plan: Option<PathBuf>,
-    pub apply_plan: Option<PathBuf>,
+    pub plan: Option<PlanRequest>,
+}
+
+pub enum PlanRequest {
+    Create(PathBuf),
+    Apply(PathBuf),
 }
 
 /// Brings the lock, the store and every agent's links in line with the manifest.
 /// Returns false when some skill or link couldn't be put in place.
-pub fn run(paths: &Paths, active: &Active, opts: &Options) -> Result<bool> {
-    if opts.plan.is_some() || opts.apply_plan.is_some() {
-        let manifest = manifest::load(paths)?;
-        // Arbitrary commands cannot promise a side-effect-free preview. Built-in
-        // apps such as Xcode run only their known export.
-        if manifest
+pub fn run(paths: &Paths, active: &Active, mut opts: Options) -> Result<bool> {
+    let manifest = manifest::load(paths)?;
+    if opts.plan.is_some()
+        && (manifest
             .skills
             .iter()
             .any(|s| matches!(s.origin, Origin::Command(_)))
-            || manifest.apps.values().any(|app| app.preset.is_none())
-        {
-            bail!("saved update plans do not support command imports; use sync or update");
-        }
+            || manifest.apps.values().any(|app| app.preset.is_none()))
+    {
+        bail!("saved update plans do not support command imports; use sync or update");
     }
-    let temporary = (opts.dry_run || opts.plan.is_some())
-        .then(tempfile::tempdir)
-        .transpose()?;
+    let (create, saved) = match opts.plan.take() {
+        Some(PlanRequest::Create(file)) => {
+            opts.dry_run = true;
+            (
+                Some((file, crate::plan::Context::read(paths, active)?)),
+                None,
+            )
+        }
+        Some(PlanRequest::Apply(file)) => {
+            let mut plan = crate::plan::Plan::load(&file, paths, active)?;
+            opts.update = Some(std::mem::take(&mut plan.names));
+            (None, Some(plan))
+        }
+        None => (None, None),
+    };
+    let temporary = opts.dry_run.then(tempfile::tempdir).transpose()?;
     let git = Git::new(
         temporary
             .as_ref()
             .map_or_else(|| paths.repos(), |t| t.path().join("repos")),
     );
-    let baseline = opts
-        .plan
-        .as_ref()
-        .map(|_| crate::plan::Context::read(paths, active))
-        .transpose()?;
-    let saved = opts
-        .apply_plan
-        .as_ref()
-        .map(|file| crate::plan::Plan::load(file, paths, active))
-        .transpose()?;
-    let options = Options {
-        dry_run: opts.dry_run || opts.plan.is_some(),
-        run_commands: opts.run_commands,
-        force: opts.force,
-        locked: opts.locked,
-        patch: opts.patch,
-        update: saved
-            .as_ref()
-            .map(|p| p.names.clone())
-            .or_else(|| opts.update.clone()),
-        ..Default::default()
-    };
-    let mut snapshots = BTreeMap::new();
     if let Some(saved) = &saved
-        && !options.dry_run
+        && !opts.dry_run
     {
         for (name, snapshot) in &saved.app_snapshots {
-            snapshot.install(paths, name, &saved.target.commands[name])?;
+            let entry = saved
+                .target
+                .commands
+                .get(name)
+                .with_context(|| format!("saved plan missing lock entry for `{name}`"))?;
+            snapshot.install(paths, name, entry)?;
         }
     }
-    let (ok, lock) = run_inner(
+    let mut engine = Engine {
         paths,
         active,
-        &options,
-        &git,
-        saved.as_ref(),
-        opts.plan.is_some(),
-        &mut snapshots,
-    )?;
-    if let Some(file) = &opts.plan {
-        if !ok {
-            bail!("update plan was not saved because some skills or links failed");
-        }
+        opts: &opts,
+        git: &git,
+        saved: saved.as_ref(),
+        planning: create.is_some(),
+        manifest,
+        old_lock: Lock::load(&paths.lock())?,
+        lock: Lock::default(),
+        snapshots: BTreeMap::new(),
+        out: Report {
+            dry_run: opts.dry_run,
+            ..Report::default()
+        },
+    };
+    let ok = engine.execute()?;
+    let Engine {
+        lock, snapshots, ..
+    } = engine;
+    if let Some((file, baseline)) = create {
+        ensure!(
+            ok,
+            "update plan was not saved because some skills or links failed"
+        );
         crate::plan::Plan::save(
-            file,
+            &file,
             paths,
             active,
-            baseline.expect("planning captured a baseline"),
-            options.update.unwrap_or_default(),
+            baseline,
+            opts.update.unwrap_or_default(),
             (lock, snapshots),
             &git,
         )?;
-        println!("Saved update plan: {}", paths.tilde(file));
+        println!("Saved update plan: {}", paths.tilde(&file));
     }
     Ok(ok)
 }
 
-fn run_inner(
-    paths: &Paths,
-    active: &Active,
-    opts: &Options,
-    git: &Git,
-    saved: Option<&crate::plan::Plan>,
+struct Engine<'a> {
+    paths: &'a Paths,
+    active: &'a Active,
+    opts: &'a Options,
+    git: &'a Git,
+    saved: Option<&'a crate::plan::Plan>,
     planning: bool,
-    snapshots: &mut crate::plan::Snapshots,
-) -> Result<(bool, Lock)> {
-    let embedded = saved.map(|p| &p.app_snapshots);
-    let planned = saved.map(|p| &p.target);
-    let mut manifest = manifest::load(paths)?;
-    let old_lock = Lock::load(&paths.lock())?;
-    let mut out = Report::new(opts.dry_run);
+    manifest: Manifest,
+    old_lock: Lock,
+    lock: Lock,
+    snapshots: crate::plan::Snapshots,
+    out: Report,
+}
 
-    // Discover before changing lock/store/links. Any failed or ambiguous group
-    // aborts the run, preserving the entire previous installation.
-    let mut repository_entries = BTreeMap::new();
-    let mut repository_commits = BTreeMap::new();
-    for (alias, group) in &manifest.repositories {
-        let options = group.skill(alias, &manifest.agents, paths)?;
-        if opts.locked || !options.enabled(active) {
-            if let Some(old) = old_lock.repositories.get(alias) {
-                repository_entries.insert(alias.clone(), old.clone());
-            }
-            continue;
-        }
-        if let Some(plan) = planned {
-            let coverage = plan
-                .repositories
-                .get(alias)
-                .context("plan missing wildcard coverage")?;
-            repository_entries.insert(alias.clone(), coverage.clone());
+impl<'a> Engine<'a> {
+    fn planned(&self) -> Option<&'a Lock> {
+        self.saved.map(|p| &p.target)
+    }
+
+    fn wants_update(&self, name: &str) -> bool {
+        self.opts
+            .update
+            .as_ref()
+            .is_some_and(|names| names.is_empty() || names.iter().any(|n| n == name))
+    }
+
+    fn execute(&mut self) -> Result<bool> {
+        let repo_commits = self.discover_repositories()?;
+        if self.opts.locked {
+            crate::lock_check::validate(
+                self.paths,
+                self.active,
+                &mut self.manifest,
+                &self.old_lock,
+            )?
+            .finish()?;
         } else {
-            let (coverage, commit) =
-                crate::repositories::discover(git, group, &manifest.agents, paths).with_context(
-                    || format!("discovering source `{alias}`; previous install preserved"),
-                )?;
-            repository_commits.insert(
-                (
-                    manifest::source_url(&coverage.source)?,
-                    coverage.git_ref.clone(),
-                ),
-                commit,
-            );
-            repository_entries.insert(alias.clone(), coverage);
+            crate::repositories::append(self.paths, &mut self.manifest, &self.lock.repositories)?;
         }
-    }
-    if opts.locked {
-        crate::lock_check::validate(paths, active, &mut manifest, &old_lock)?.finish()?;
-    } else {
-        crate::repositories::append(paths, &mut manifest, &repository_entries)?;
+        self.sync_apps()?;
+        let published: BTreeSet<String> = self
+            .snapshots
+            .keys()
+            .chain(self.saved.into_iter().flat_map(|s| s.app_snapshots.keys()))
+            .cloned()
+            .collect();
+        self.validate_update_targets()?;
+
+        self.lock.version = self.old_lock.version;
+        self.lock.skills = self
+            .manifest
+            .skills
+            .iter()
+            .filter(|s| !s.enabled(self.active))
+            .filter_map(|s| Some((s.name.clone(), self.old_lock.skills.get(&s.name)?.clone())))
+            .collect();
+
+        let mut failed = self.sync_git_skills(&repo_commits)?;
+        let unavailable = self.sync_command_skills(&mut failed)?;
+        let failed_plugins = self.sync_plugins()?;
+
+        if !self.opts.locked
+            && (!self.lock.commands.is_empty()
+                || self
+                    .lock
+                    .repositories
+                    .values()
+                    .any(|c| c.producer.is_some())
+                || self.old_lock.version >= crate::lock::VERSION)
+        {
+            self.lock.version = crate::lock::VERSION;
+        }
+        self.lock.version = self.lock.version_for_plugins();
+        for name in &failed {
+            if let Some(entry) = self.old_lock.commands.get(name) {
+                self.lock.commands.insert(name.clone(), entry.clone());
+            }
+            match self.old_lock.skills.get(name) {
+                Some(old) => {
+                    self.lock.skills.insert(name.clone(), old.clone());
+                }
+                None => {
+                    self.lock.skills.remove(name);
+                }
+            }
+        }
+
+        let recorded = State::load(&self.paths.state())?;
+        let desired = self.compute_desired_links(&recorded, &failed, &unavailable, &published);
+        if self.opts.locked && self.lock != self.old_lock {
+            bail!("skills.lock is out of date: run `skl sync` without --locked");
+        }
+        let state = reconcile(self.paths, &recorded, &desired, self.opts, &mut self.out)?;
+        let installs = crate::plugins::apply(
+            self.paths,
+            &self.manifest.plugins,
+            &self.lock.plugins,
+            &failed_plugins,
+            self.active,
+            self.opts.dry_run,
+        )?;
+        for note in installs.notes {
+            self.out.note(note);
+        }
+        for (name, err) in installs.errors {
+            self.out.error(&name, &err);
+        }
+        for conflict in installs.conflicts {
+            self.out.conflict(conflict);
+        }
+        self.out.plugins += installs.changed;
+
+        if !self.opts.dry_run {
+            if !self.opts.locked && (self.lock != self.old_lock || !self.paths.lock().exists()) {
+                self.lock.save(&self.paths.lock())?;
+            }
+            state.save(&self.paths.state())?;
+        }
+        for path in garbage(self.paths, &self.lock, &state, &installs.state, &published)? {
+            if self.opts.dry_run {
+                self.out
+                    .note(format!("would delete cached {}", self.paths.tilde(&path)));
+            } else {
+                delete_cached(self.paths, &path)
+                    .with_context(|| format!("deleting cached {}", self.paths.tilde(&path)))?;
+                self.out
+                    .note(format!("deleted cached {}", self.paths.tilde(&path)));
+            }
+            self.out.deleted += 1;
+        }
+        Ok(self.out.finish(&self.manifest, self.active))
     }
 
-    // App sources export before anything changes. A failed export keeps each
-    // member's previous snapshot, and a missing app skips its members.
-    let mut app_entries = BTreeMap::new();
-    let mut unavailable_apps = BTreeSet::new();
-    let explicit: BTreeSet<String> = manifest.skills.iter().map(|s| s.name.clone()).collect();
-    for (alias, app) in &manifest.apps {
-        let members: BTreeMap<String, CommandSkill> = old_lock
+    fn discover_repositories(&mut self) -> Result<BTreeMap<(String, Option<String>), String>> {
+        let mut commits = BTreeMap::new();
+        for (alias, group) in &self.manifest.repositories {
+            if self.opts.locked || !group.enabled(self.active) {
+                if let Some(old) = self.old_lock.repositories.get(alias) {
+                    self.lock.repositories.insert(alias.clone(), old.clone());
+                }
+                continue;
+            }
+            if let Some(plan) = self.planned() {
+                let coverage = plan
+                    .repositories
+                    .get(alias)
+                    .context("plan missing wildcard coverage")?;
+                self.lock
+                    .repositories
+                    .insert(alias.clone(), coverage.clone());
+            } else {
+                let (coverage, commit) = crate::repositories::discover(self.git, group)
+                    .with_context(|| {
+                        format!("discovering source `{alias}`; previous install preserved")
+                    })?;
+                commits.insert(
+                    (
+                        manifest::source_url(&coverage.source)?,
+                        coverage.git_ref.clone(),
+                    ),
+                    commit,
+                );
+                self.lock.repositories.insert(alias.clone(), coverage);
+            }
+        }
+        Ok(commits)
+    }
+
+    fn sync_apps(&mut self) -> Result<()> {
+        let mut unavailable = BTreeSet::new();
+        for alias in self.manifest.apps.keys().cloned().collect::<Vec<_>>() {
+            if self.sync_one_app(&alias)? {
+                unavailable.insert(alias);
+            }
+        }
+        if !self.opts.locked {
+            crate::export::append(
+                self.paths,
+                &mut self.manifest,
+                &self.lock.commands,
+                &unavailable,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A missing app keeps its cache but contributes no links.
+    fn sync_one_app(&mut self, alias: &str) -> Result<bool> {
+        let app = self
+            .manifest
+            .apps
+            .get(alias)
+            .context("missing app source")?;
+        let mut members: BTreeMap<_, _> = self
+            .old_lock
             .commands
             .iter()
-            .filter(|(_, entry)| entry.repository.as_deref() == Some(alias.as_str()))
+            .filter(|(_, entry)| entry.repository.as_deref() == Some(alias))
             .map(|(name, entry)| (name.clone(), entry.clone()))
             .collect();
-        if opts.locked {
-            // The shared validator has already checked selection and provenance.
-            // Only an install needs the active members' local snapshots.
+        let old_coverage = self.old_lock.repositories.get(alias);
+        if self.opts.locked {
             for (name, entry) in &members {
-                if app.targets(name).enabled(active)
-                    && !crate::export::stored(paths, name, entry)
+                if app.targets(name).enabled(self.active)
+                    && !crate::export::stored(self.paths, name, entry)
                         .join("SKILL.md")
                         .is_file()
                 {
@@ -200,663 +341,651 @@ fn run_inner(
                     );
                 }
             }
-            app_entries.extend(members);
-            if let Some(coverage) = old_lock.repositories.get(alias) {
-                repository_entries.insert(alias.clone(), coverage.clone());
+            self.lock.commands.extend(members);
+            if let Some(coverage) = old_coverage {
+                self.lock
+                    .repositories
+                    .insert(alias.to_owned(), coverage.clone());
             }
-            continue;
+            return Ok(false);
         }
-        let selected: BTreeMap<String, CommandSkill> = members
-            .iter()
-            .filter(|(name, _)| app.selects(name))
-            .map(|(name, entry)| (name.clone(), entry.clone()))
-            .collect();
-        let old_coverage = old_lock
-            .repositories
-            .get(alias)
-            .filter(|c| c.producer.is_some())
-            .cloned();
-        let keep_coverage = |entries: &mut BTreeMap<String, Coverage>| {
-            if app.skills.is_none()
-                && let Some(coverage) = &old_coverage
-            {
-                entries.insert(alias.clone(), coverage.clone());
-            }
-        };
-        let requested = opts.update.as_ref().is_none_or(|names| {
-            names.is_empty()
-                || names
-                    .iter()
-                    .any(|name| !explicit.contains(name) && app.selects(name))
-        });
-        let event = |out: &mut Report, name: &str, entry: &CommandSkill| {
-            if members.get(name) != Some(entry) {
-                let version = entry.snapshot.version.replace('\n', " / ");
-                out.event(
-                    if members.contains_key(name) {
-                        '↑'
-                    } else {
-                        '+'
-                    },
-                    name,
-                    format!("{alias} {version}").trim_end().to_owned(),
-                );
-            }
-        };
-        if let Some(plan) = planned {
+        if let Some(plan) = self.planned() {
             for (name, entry) in &plan.commands {
-                if entry.repository.as_deref() == Some(alias.as_str()) {
-                    event(&mut out, name, entry);
-                    app_entries.insert(name.clone(), entry.clone());
+                if entry.repository.as_deref() == Some(alias) {
+                    report_app_event(&mut self.out, alias, &members, name, entry);
+                    self.lock.commands.insert(name.clone(), entry.clone());
                 }
             }
-            for name in members.keys().filter(|n| !app_entries.contains_key(*n)) {
-                out.event('-', name, alias.clone());
+            for name in members
+                .keys()
+                .filter(|n| !self.lock.commands.contains_key(*n))
+            {
+                self.out.event(EventKind::Removed, name, alias.to_owned());
             }
             if let Some(coverage) = plan.repositories.get(alias) {
-                repository_entries.insert(alias.clone(), coverage.clone());
+                self.lock
+                    .repositories
+                    .insert(alias.to_owned(), coverage.clone());
             }
-        } else if !app.enabled(active) {
-            app_entries.extend(members.clone());
-            if let Some(coverage) = &old_coverage {
-                repository_entries.insert(alias.clone(), coverage.clone());
+            return Ok(false);
+        }
+        let mut coverage = old_coverage.filter(|c| c.producer.is_some()).cloned();
+        let mut unavailable = false;
+        if app.enabled(self.active) {
+            if app.is_empty() {
+                return Ok(false);
             }
-        } else if app.is_empty() {
-            continue;
-        } else if !requested {
-            app_entries.extend(selected);
-            keep_coverage(&mut repository_entries);
-        } else if opts.dry_run && !planning {
-            out.note(format!(
-                "{alias}: would run `{}` and select its skills{}",
-                app.producer.command.join(" "),
-                if members.is_empty() {
-                    ""
-                } else {
-                    "; cached snapshots it replaces would be deleted too"
-                }
-            ));
-            app_entries.extend(selected);
-            keep_coverage(&mut repository_entries);
-        } else if !opts.run_commands && !planning {
-            // Like command imports, exports wait for an explicit sync or update.
-            out.note(format!(
-                "{alias}: app export requires an explicit sync or update"
-            ));
-            app_entries.extend(selected);
-            keep_coverage(&mut repository_entries);
-        } else {
-            let result = crate::export::Export::run(app).and_then(|export| {
-                let Some(export) = export else {
-                    return Ok(None);
-                };
-                let staging = planning.then(tempfile::tempdir).transpose()?;
-                let mut install_paths = paths.clone();
-                if let Some(stage) = &staging {
-                    install_paths.data = stage.path().to_owned();
-                }
-                let (entries, errors) = export.install(
-                    &install_paths,
+            let requested = self.opts.update.as_ref().is_none_or(|names| {
+                names.is_empty()
+                    || names.iter().any(|name| {
+                        app.selects(name) && !self.manifest.skills.iter().any(|s| s.name == *name)
+                    })
+            });
+            if requested && (self.planning || (self.opts.run_commands && !self.opts.dry_run)) {
+                match export_app(
+                    self.paths,
                     alias,
                     app,
                     &members,
-                    &manifest,
-                    opts.update.as_ref(),
-                )?;
-                if planning {
-                    for (name, entry) in &entries {
-                        let staged = crate::app::skill_dir(&install_paths, name, entry);
-                        let source = if staged.exists() {
-                            staged
-                        } else {
-                            crate::export::stored(paths, name, entry)
-                        };
-                        snapshots.insert(name.clone(), crate::export::Snapshot::capture(&source)?);
+                    &self.manifest,
+                    self.opts,
+                    self.planning.then_some(&mut self.snapshots),
+                ) {
+                    Ok(Some((entries, errors, next))) => {
+                        for (name, entry) in &entries {
+                            report_app_event(&mut self.out, alias, &members, name, entry);
+                        }
+                        for error in errors {
+                            self.out.error(alias, &error);
+                        }
+                        members = entries;
+                        coverage = next;
                     }
+                    Ok(None) => {
+                        self.out.note(format!("{alias}: app unavailable; skipping"));
+                        unavailable = true;
+                    }
+                    Err(err) => self.out.error(alias, &format!("{err:#}")),
                 }
-                let coverage = app
-                    .skills
-                    .is_none()
-                    .then(|| export.coverage(app))
-                    .transpose()?;
-                Ok(Some((entries, errors, coverage)))
-            });
-            match result {
-                Ok(Some((entries, errors, coverage))) => {
-                    for (name, entry) in &entries {
-                        event(&mut out, name, entry);
-                    }
-                    app_entries.extend(entries);
-                    if let Some(coverage) = coverage {
-                        repository_entries.insert(alias.clone(), coverage);
-                    }
-                    for error in errors {
-                        out.error(alias, &error);
-                    }
-                }
-                Ok(None) => {
-                    // Like a missing command, keep the cache for other machines.
-                    out.note(format!("{alias}: app unavailable; skipping"));
-                    unavailable_apps.insert(alias.clone());
-                    app_entries.extend(members.clone());
-                    if let Some(coverage) = &old_coverage {
-                        repository_entries.insert(alias.clone(), coverage.clone());
-                    }
-                }
-                Err(err) => {
-                    out.error(alias, &format!("{err:#}"));
-                    app_entries.extend(selected);
-                    keep_coverage(&mut repository_entries);
+            } else if requested && self.opts.dry_run {
+                let suffix = if members.is_empty() {
+                    ""
+                } else {
+                    "; cached snapshots it replaces would be deleted too"
+                };
+                self.out.note(format!(
+                    "{alias}: would run `{}` and select its skills{suffix}",
+                    app.producer.command.join(" ")
+                ));
+            } else if requested {
+                self.out.note(format!(
+                    "{alias}: app export requires an explicit sync or update"
+                ));
+            }
+            if !unavailable {
+                members.retain(|name, _| app.selects(name));
+                if app.skills.is_some() {
+                    coverage = None;
                 }
             }
         }
-    }
-    if !opts.locked {
-        crate::export::append(paths, &mut manifest, &app_entries, &unavailable_apps)?;
-    }
-    // Applying a plan publishes its snapshots under `commands`, so its preview must
-    // not count on content still cached where version 2 locks kept it.
-    let published: BTreeSet<String> = snapshots
-        .keys()
-        .chain(embedded.into_iter().flat_map(|e| e.keys()))
-        .cloned()
-        .collect();
-    for skill in &mut manifest.skills {
-        if skill.group.is_some()
-            && published.contains(&skill.name)
-            && let Some(entry) = app_entries.get(&skill.name)
-        {
-            skill.origin = Origin::Local(crate::app::skill_dir(paths, &skill.name, entry));
+        self.lock.commands.extend(members);
+        if let Some(entry) = coverage {
+            self.lock.repositories.insert(alias.to_owned(), entry);
         }
+        Ok(unavailable)
     }
 
-    // Excluded skills retain their lock entries across machines with different OSes
-    // or profiles. Their owned links are removed by reconciliation below.
-    let enabled = |skill: &Skill| skill.enabled(active);
-    if let Some(names) = &opts.update {
+    fn validate_update_targets(&self) -> Result<()> {
+        let Some(names) = &self.opts.update else {
+            return Ok(());
+        };
         for name in names {
-            if let Some(plugin) = manifest.plugins.iter().find(|p| &p.name == name) {
-                if !plugin.enabled(active) {
+            if let Some(plugin) = self.manifest.plugins.iter().find(|p| &p.name == name) {
+                if !plugin.enabled(self.active) {
                     bail!("plugin `{name}` isn't enabled on this machine");
                 }
                 continue;
             }
-            match manifest.skills.iter().find(|s| &s.name == name) {
+            match self.manifest.skills.iter().find(|s| &s.name == name) {
                 None => bail!("`{name}` isn't in the manifest"),
                 Some(skill) if !manifest::matches_os(&skill.targets.os) => {
                     bail!("`{name}` is not enabled on {}", std::env::consts::OS)
                 }
-                Some(skill) if !enabled(skill) => {
+                Some(skill) if !skill.enabled(self.active) => {
                     bail!("`{name}` isn't in this machine's profiles")
                 }
                 Some(_) => {}
             }
         }
+        Ok(())
     }
-    let wants_update = |name: &str| {
-        opts.update
-            .as_ref()
-            .is_some_and(|names| names.is_empty() || names.iter().any(|n| n == name))
-    };
 
-    let git_skills: Vec<(&Skill, &GitOrigin)> = manifest
-        .skills
-        .iter()
-        .filter(|s| enabled(s))
-        .filter_map(|s| match &s.origin {
-            Origin::Git(origin) => Some((s, origin)),
-            _ => None,
-        })
-        .collect();
-    let stale: Vec<&(&Skill, &GitOrigin)> = git_skills
-        .iter()
-        .filter(|(s, origin)| {
-            wants_update(&s.name)
-                || !old_lock
-                    .skills
-                    .get(&s.name)
-                    .is_some_and(|l| l.matches(origin))
-        })
-        .collect();
-
-    // Resolve refs once per (url, ref) and fetch once per (url, commit).
-    let refs: Vec<(String, Option<String>)> = if planned.is_some() {
-        Vec::new()
-    } else {
-        dedup(
-            stale
-                .iter()
-                .map(|(_, o)| (o.repo.url.clone(), o.repo.git_ref.clone())),
-        )
-    };
-    let resolved: BTreeMap<_, _> = refs
-        .iter()
-        .cloned()
-        .zip(par_map(&refs, |(url, r)| {
-            match repository_commits.get(&(url.clone(), r.clone())) {
-                Some(commit) => Ok(commit.clone()),
-                None => git.resolve(url, r.as_deref()).map_err(|e| format!("{e:#}")),
-            }
-        }))
-        .collect();
-
-    let mut commits: BTreeMap<String, Result<CommitKey, String>> = BTreeMap::new();
-    for (skill, origin) in &git_skills {
-        let commit = if stale.iter().any(|(s, _)| s.name == skill.name) {
-            if let Some(plan) = planned {
-                Ok(plan.skills[&skill.name].commit.clone())
-            } else {
-                resolved[&(origin.repo.url.clone(), origin.repo.git_ref.clone())].clone()
-            }
-        } else {
-            Ok(old_lock.skills[&skill.name].commit.clone())
-        };
-        commits.insert(
-            skill.name.clone(),
-            commit.map(|commit| CommitKey {
-                url: origin.repo.url.clone(),
-                commit,
-            }),
-        );
-    }
-    // Only each skill's own directory is unpacked, at store/<repo>/<commit>/<name>.
-    let skill_dir = |url: &str, commit: &str, subdir: &str| {
-        let dir = paths.store().join(git::cache_key(url)).join(commit);
-        dir.join(store_name(subdir))
-    };
-    // A skill already in the store needs no network unless it must be located again.
-    let fetches: Vec<CommitKey> = dedup(git_skills.iter().filter_map(|(skill, _)| {
-        let key = commits[&skill.name].as_ref().ok()?;
-        let needed = stale.iter().any(|(s, _)| s.name == skill.name)
-            || !skill_dir(&key.url, &key.commit, &old_lock.skills[&skill.name].subdir).exists();
-        needed.then(|| key.clone())
-    }));
-    let fetched: BTreeMap<_, _> = fetches
-        .iter()
-        .cloned()
-        .zip(par_map(&fetches, |CommitKey { url, commit }| {
-            git.ensure_commit(url, commit).map_err(|e| format!("{e:#}"))
-        }))
-        .collect();
-
-    // Build the new lock, keeping the old entry for any skill that failed so a flaky
-    // network never drops it.
-    let mut lock = Lock {
-        version: old_lock.version,
-        commands: app_entries,
-        repositories: repository_entries,
-        skills: manifest
+    fn sync_git_skills(
+        &mut self,
+        repo_commits: &BTreeMap<(String, Option<String>), String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut skills = Vec::new();
+        let mut refs = BTreeSet::new();
+        let plan = self.planned();
+        for skill in self
+            .manifest
             .skills
             .iter()
-            .filter(|s| !enabled(s))
-            .filter_map(|s| Some((s.name.clone(), old_lock.skills.get(&s.name)?.clone())))
-            .collect(),
-        plugins: BTreeMap::new(),
-    };
-    let mut failed = BTreeSet::new();
-    let mut candidates = BTreeMap::new();
-    for (skill, origin) in &git_skills {
-        let name = &skill.name;
-        let entry = if stale.iter().any(|(s, _)| &s.name == name) {
-            locate(git, origin, &commits[name], &fetched, &mut candidates, name)
-        } else {
-            Ok(old_lock.skills[name].clone())
-        };
-        match entry {
-            Ok(entry) => {
-                match old_lock.skills.get(name) {
-                    None => out.event(
-                        '+',
-                        name,
-                        format!("{} @ {}", entry.source, short(&entry.commit)),
-                    ),
-                    Some(old) if old == &entry => {}
-                    Some(old) => {
-                        let (mark, head) = if old.commit != entry.commit {
-                            (
-                                '↑',
-                                format!("{} → {}", short(&old.commit), short(&entry.commit)),
-                            )
-                        } else {
-                            ('~', format!("{} @ {}", entry.source, short(&entry.commit)))
-                        };
-                        match describe_change(git, old, &entry, &origin.repo.url, opts.patch) {
-                            Ok(text) if text.trim().is_empty() => {
-                                out.event(mark, name, format!("{head} (its files didn't change)"))
-                            }
-                            Ok(text) => {
-                                out.event(mark, name, head);
-                                out.block(&text);
-                            }
-                            Err(err) => {
-                                out.event(mark, name, head);
-                                out.note(format!("couldn't show what changed: {err:#}"));
-                            }
-                        }
-                    }
-                }
-                lock.skills.insert(name.clone(), entry);
-            }
-            Err(err) => {
-                out.error(name, &err);
-                failed.insert(name.clone());
-                if let Some(old) = old_lock.skills.get(name) {
-                    lock.skills.insert(name.clone(), old.clone());
-                }
-            }
-        }
-    }
-    for name in old_lock.skills.keys() {
-        if !manifest.skills.iter().any(|s| &s.name == name) {
-            out.event('-', name, String::new());
-        }
-    }
-
-    if let Some(plan) = planned {
-        for (name, entry) in &lock.skills {
-            if !failed.contains(name) && plan.skills.get(name) != Some(entry) {
-                bail!("update plan entry for `{name}` does not match the resolved skill");
-            }
-        }
-    }
-    let unpack: Vec<(CommitKey, String)> = dedup(
-        git_skills
-            .iter()
-            .filter(|(s, _)| !failed.contains(&s.name))
-            .filter_map(|(s, o)| {
-                lock.skills.get(&s.name).map(|l| {
-                    (
-                        CommitKey {
-                            url: o.repo.url.clone(),
-                            commit: l.commit.clone(),
-                        },
-                        l.subdir.clone(),
-                    )
-                })
-            })
-            .filter(|(key, subdir)| !skill_dir(&key.url, &key.commit, subdir).exists()),
-    );
-    if !opts.dry_run {
-        let results = par_map(&unpack, |(key, subdir)| {
-            let CommitKey { url, commit } = key;
-            let repo = match fetched.get(key) {
-                Some(Ok(repo)) => repo.clone(),
-                Some(Err(err)) => return Err(err.clone()),
-                None => git
-                    .ensure_commit(url, commit)
-                    .map_err(|e| format!("{e:#}"))?,
+            .filter(|s| s.enabled(self.active))
+        {
+            let Origin::Git(origin) = &skill.origin else {
+                continue;
             };
-            unpack_skill(git, &repo, commit, subdir, &skill_dir(url, commit, subdir))
+            let name = &skill.name;
+            let pinned = self
+                .old_lock
+                .skills
+                .get(name)
+                .filter(|old| !self.wants_update(name) && old.matches(origin));
+            let reference = (origin.repo.url.clone(), origin.repo.git_ref.clone());
+            if pinned.is_none() && plan.is_none() {
+                refs.insert(reference.clone());
+            }
+            skills.push((name, origin, reference, pinned));
+        }
+
+        // Resolve each ref once, then share fetches even across different refs.
+        let resolved = parallel(refs, |key| match repo_commits.get(key) {
+            Some(commit) => Ok(commit.clone()),
+            None => self
+                .git
+                .resolve(&key.0, key.1.as_deref())
+                .map_err(|e| format!("{e:#}")),
+        });
+        let mut fetches = BTreeSet::new();
+        let mut jobs = Vec::new();
+        for (name, origin, reference, pinned) in skills {
+            let commit = match (pinned, plan) {
+                (Some(old), _) => Ok(old.commit.clone()),
+                (None, Some(plan)) => plan
+                    .skills
+                    .get(name)
+                    .map(|e| e.commit.clone())
+                    .ok_or_else(|| format!("plan missing skill `{name}`")),
+                (None, None) => resolved
+                    .get(&reference)
+                    .context("unresolved reference")?
+                    .clone(),
+            };
+            let key = commit.map(|commit| CommitKey {
+                url: reference.0,
+                commit,
+            });
+            if let Ok(key) = &key
+                && pinned.is_none_or(|old| {
+                    !self
+                        .paths
+                        .store_dir(&key.url, &key.commit, &old.subdir)
+                        .exists()
+                })
+            {
+                fetches.insert(key.clone());
+            }
+            jobs.push((name, origin, key, pinned));
+        }
+        let fetched = parallel(fetches, |key| {
+            self.git
+                .ensure_commit(&key.url, &key.commit)
                 .map_err(|e| format!("{e:#}"))
         });
-        for ((CommitKey { url, commit }, subdir), result) in unpack.iter().zip(results) {
-            if let Err(err) = result {
-                for (skill, origin) in &git_skills {
-                    if origin.repo.url == *url
-                        && lock
-                            .skills
-                            .get(&skill.name)
-                            .is_some_and(|l| &l.commit == commit && &l.subdir == subdir)
-                    {
-                        out.error(&skill.name, &err);
-                        failed.insert(skill.name.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut unavailable = BTreeSet::new();
-    for skill in &manifest.skills {
-        let Origin::Command(origin) = &skill.origin else {
-            continue;
-        };
-        let name = &skill.name;
-        let old = old_lock.commands.get(name);
-        if let Some(entry) = old {
-            lock.commands.insert(name.clone(), entry.clone());
-        }
-        if !enabled(skill) {
-            continue;
-        }
-        if opts.locked {
-            let entry = old.context("validated command snapshot missing")?;
-            let dir = crate::app::skill_dir(paths, name, entry);
-            crate::export::Snapshot::capture(&dir)?
-                .verify(&entry.snapshot)
-                .with_context(|| format!("{name}: command snapshot is not cached or valid"))?;
-        } else if opts.dry_run || !opts.run_commands {
-            out.note(format!(
-                "{name}: command import requires an explicit sync or update without --dry-run{}",
-                if opts.dry_run && old.is_some() {
-                    "; a changed export would delete the cached snapshot"
-                } else {
-                    ""
-                }
-            ));
-            failed.insert(name.clone());
-        } else if opts
-            .update
-            .as_ref()
-            .is_none_or(|names| names.is_empty() || names.contains(name))
-        {
-            let result = crate::app::import(origin).and_then(|result| {
-                let Some((entry, snapshot)) = result else {
-                    return Ok(None);
+        let mut failed = BTreeSet::new();
+        let mut candidates = BTreeMap::new();
+        let mut unpack = BTreeMap::<_, Vec<&String>>::new();
+        for (name, origin, key, pinned) in jobs {
+            let result = key.and_then(|key| {
+                let entry = match pinned {
+                    Some(old) => old.clone(),
+                    None => locate(self.git, origin, &key, &fetched, &mut candidates, name)?,
                 };
-                let previous = old.map(|e| crate::app::skill_dir(paths, name, e));
-                let changed = old != Some(&entry);
-                let diff = if changed {
-                    snapshot.diff(
-                        previous.as_deref().filter(|p| p.is_dir()),
-                        false,
-                        opts.patch,
-                    )?
-                } else {
-                    String::new()
-                };
-                snapshot
-                    .install_at(&crate::app::skill_dir(paths, name, &entry), &entry.snapshot)?;
-                if changed {
-                    out.event(
-                        if old.is_some() { '~' } else { '+' },
-                        name,
-                        format!("command {}", entry.snapshot.version),
-                    );
-                    out.block(&diff);
-                }
-                Ok(Some(entry))
+                Ok((key, entry))
             });
             match result {
-                Ok(Some(entry)) => {
-                    lock.commands.insert(name.clone(), entry);
-                }
-                Ok(None) => {
-                    out.note(format!("{name}: app unavailable; skipping"));
-                    unavailable.insert(name.clone());
+                Ok((key, entry)) => {
+                    report_git_change(
+                        self.git,
+                        name,
+                        self.old_lock.skills.get(name),
+                        &entry,
+                        &key.url,
+                        self.opts.patch,
+                        &mut self.out,
+                    );
+                    if !self.opts.dry_run
+                        && !self
+                            .paths
+                            .store_dir(&key.url, &key.commit, &entry.subdir)
+                            .exists()
+                    {
+                        unpack
+                            .entry((key, entry.subdir.clone()))
+                            .or_default()
+                            .push(name);
+                    }
+                    self.lock.skills.insert(name.clone(), entry);
                 }
                 Err(err) => {
-                    out.error(name, &format!("{err:#}"));
+                    self.out.error(name, &err);
                     failed.insert(name.clone());
                 }
             }
-        } else if old.is_none() {
-            failed.insert(name.clone());
         }
-    }
-    let (plugin_entries, plugin_events) = crate::plugins::resolve(
-        paths,
-        git,
-        &manifest.plugins,
-        &old_lock.plugins,
-        planned.map(|plan| &plan.plugins),
-        active,
-        opts,
-    )?;
-    let mut failed_plugins = BTreeSet::new();
-    for event in plugin_events {
-        match event {
-            crate::plugins::Event::Added(name, detail) => out.event('+', &name, detail),
-            crate::plugins::Event::Moved(name, old, new) => {
-                out.event('↑', &name, format!("plugin {old} → {new}"))
-            }
-            crate::plugins::Event::Diff(text) => out.block(&text),
-            crate::plugins::Event::Error(name, err) => {
-                out.error(&name, &err);
-                failed_plugins.insert(name);
+        for name in self.old_lock.skills.keys() {
+            if !self.manifest.skills.iter().any(|s| &s.name == name) {
+                self.out.event(EventKind::Removed, name, String::new());
             }
         }
-    }
-    for name in old_lock.plugins.keys() {
-        if !manifest.plugins.iter().any(|p| &p.name == name) {
-            out.event('-', name, "plugin".into());
-        }
-    }
-    if let Some(plan) = planned {
-        for (name, entry) in &plugin_entries {
-            if !failed_plugins.contains(name) && plan.plugins.get(name) != Some(entry) {
-                bail!("update plan entry for plugin `{name}` does not match the resolved plugin");
-            }
-        }
-    }
-    lock.plugins = plugin_entries;
-
-    // Version 1 remains byte-for-byte stable for locked legacy installs.
-    if !opts.locked
-        && (!lock.commands.is_empty()
-            || lock.repositories.values().any(|c| c.producer.is_some())
-            || old_lock.version >= crate::lock::VERSION)
-    {
-        lock.version = crate::lock::VERSION;
-    }
-    lock.version = lock.version_for_plugins();
-
-    // A skill that failed keeps its previous lock entry, store content and links, so a
-    // flaky network or a broken upstream never uninstalls something that worked.
-    for name in &failed {
-        if let Some(entry) = old_lock.commands.get(name) {
-            lock.commands.insert(name.clone(), entry.clone());
-        }
-        match old_lock.skills.get(name) {
-            Some(old) => lock.skills.insert(name.clone(), old.clone()),
-            None => lock.skills.remove(name),
-        };
-    }
-    let recorded = State::load(&paths.state())?;
-
-    // Work out where every link should point.
-    let mut desired = BTreeMap::new();
-    for skill in manifest.skills.iter().filter(|s| enabled(s)) {
-        if unavailable.contains(&skill.name) {
-            continue;
-        }
-        if failed.contains(&skill.name) {
-            for agent in &skill.targets.agents {
-                let link = agent.dir.join(&skill.name);
-                if let Some(target) = recorded.get(&link) {
-                    desired.insert(link, target.clone());
+        if let Some(plan) = plan {
+            for (name, entry) in &self.lock.skills {
+                if plan.skills.get(name) != Some(entry) {
+                    bail!("update plan entry for `{name}` does not match the resolved skill");
                 }
             }
-            continue;
         }
-        let target = match &skill.origin {
-            Origin::Command(_) => {
-                let Some(entry) = lock.commands.get(&skill.name) else {
-                    continue;
-                };
-                crate::app::skill_dir(paths, &skill.name, entry)
+        unpack_skills(
+            self.git,
+            self.paths,
+            &fetched,
+            &unpack,
+            &mut failed,
+            &mut self.out,
+        );
+        Ok(failed)
+    }
+
+    fn sync_command_skills(&mut self, failed: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut unavailable = BTreeSet::new();
+        for skill in &self.manifest.skills {
+            let Origin::Command(origin) = &skill.origin else {
+                continue;
+            };
+            let name = &skill.name;
+            let old = self.old_lock.commands.get(name);
+            if let Some(entry) = old {
+                self.lock.commands.insert(name.clone(), entry.clone());
             }
-            Origin::OptionalLocal(dir)
-                if fs::metadata(dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
-            {
-                out.note(format!("{}: app path unavailable; skipping", skill.name));
+            if !skill.enabled(self.active) {
                 continue;
             }
-            Origin::Git(origin) => {
-                let entry = &lock.skills[&skill.name];
-                skill_dir(&origin.repo.url, &entry.commit, &entry.subdir)
+            if self.opts.locked {
+                let entry = old.context("validated command snapshot missing")?;
+                let dir = crate::app::skill_dir(self.paths, name, entry);
+                crate::export::Snapshot::capture(&dir)?
+                    .verify(&entry.snapshot)
+                    .with_context(|| format!("{name}: command snapshot is not cached or valid"))?;
+                continue;
             }
-            Origin::Local(dir) | Origin::OptionalLocal(dir) => {
-                let embedded_content = embedded
-                    .is_some_and(|snapshots| snapshots.contains_key(&skill.name))
-                    || planning && snapshots.contains_key(&skill.name);
-                // Without an export, a new app member has nothing to link yet.
-                if (opts.dry_run || !opts.run_commands)
-                    && !embedded_content
-                    && manifest.apps.values().any(|app| app.selects(&skill.name))
-                    && dir.starts_with(paths.store().join("commands"))
-                    && !dir.join("SKILL.md").is_file()
-                {
-                    continue;
+            if self.opts.dry_run || !self.opts.run_commands {
+                self.out.note(format!(
+                    "{name}: command import requires an explicit sync or update without --dry-run{}",
+                    if self.opts.dry_run && old.is_some() {
+                        "; a changed export would delete the cached snapshot"
+                    } else {
+                        ""
+                    }
+                ));
+                failed.insert(name.clone());
+                continue;
+            }
+            if self.opts.update.is_some() && !self.wants_update(name) {
+                if old.is_none() {
+                    failed.insert(name.clone());
                 }
-                if !embedded_content && !dir.join("SKILL.md").is_file() {
-                    out.error(
-                        &skill.name,
-                        &format!("{} has no SKILL.md", paths.tilde(dir)),
-                    );
-                    for agent in &skill.targets.agents {
-                        let link = agent.dir.join(&skill.name);
-                        if let Some(target) = recorded.get(&link) {
-                            desired.insert(link, target.clone());
+                continue;
+            }
+            match import_command_skill(
+                self.paths,
+                name,
+                origin,
+                old,
+                self.opts.patch,
+                &mut self.out,
+            ) {
+                Ok(Some(entry)) => {
+                    self.lock.commands.insert(name.clone(), entry);
+                }
+                Ok(None) => {
+                    self.out.note(format!("{name}: app unavailable; skipping"));
+                    unavailable.insert(name.clone());
+                }
+                Err(err) => {
+                    self.out.error(name, &format!("{err:#}"));
+                    failed.insert(name.clone());
+                }
+            }
+        }
+        Ok(unavailable)
+    }
+
+    fn sync_plugins(&mut self) -> Result<BTreeSet<String>> {
+        let mut failed_plugins = BTreeSet::new();
+        for plugin in &self.manifest.plugins {
+            let name = &plugin.name;
+            let previous = self.old_lock.plugins.get(name);
+            // A disabled or failed plugin keeps its old pin.
+            if let Some(entry) = previous {
+                self.lock.plugins.insert(name.clone(), entry.clone());
+            }
+            if !plugin.enabled(self.active) {
+                continue;
+            }
+            let pinned = previous.filter(|e| !self.wants_update(name) && e.same_source(plugin));
+            let unpack = |entry: &LockedPlugin, dir: &str| {
+                plugins::ensure_unpacked(self.paths, self.git, plugin, &entry.commit, dir)
+            };
+            if let Some(entry) = pinned.filter(|e| e.matches(plugin)) {
+                if !self.opts.dry_run {
+                    for dir in entry.subdirs.values() {
+                        if let Err(err) = unpack(entry, dir) {
+                            self.out.error(name, &format!("{err:#}"));
+                            failed_plugins.insert(name.clone());
                         }
                     }
+                }
+                continue;
+            }
+            if self.opts.locked {
+                bail!(
+                    "skills.lock is out of date for plugin `{name}`: run `skl sync` without --locked"
+                );
+            }
+            let commit = self
+                .planned()
+                .and_then(|p| p.plugins.get(name))
+                .or(pinned)
+                .map(|e| e.commit.as_str());
+            let resolved = plugins::resolve(self.git, plugin, commit).and_then(|entry| {
+                if !self.opts.dry_run {
+                    for dir in entry.subdirs.values() {
+                        unpack(&entry, dir)?;
+                    }
+                }
+                Ok(entry)
+            });
+            match resolved {
+                Ok(entry) => {
+                    let new = short_sha(&entry.commit);
+                    match previous {
+                        None => self.out.event(
+                            EventKind::Added,
+                            name,
+                            format!("plugin {} @ {new}", plugin.repo.source),
+                        ),
+                        Some(old) if old.commit != entry.commit => {
+                            self.plugin_diffs(plugin, old, &entry);
+                            self.out.event(
+                                EventKind::Moved,
+                                name,
+                                format!("plugin {} → {new}", short_sha(&old.commit)),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                    self.lock.plugins.insert(name.clone(), entry);
+                }
+                Err(err) => {
+                    self.out.error(name, &format!("{err:#}"));
+                    failed_plugins.insert(name.clone());
+                }
+            }
+        }
+        for name in self.old_lock.plugins.keys() {
+            if !self.manifest.plugins.iter().any(|p| &p.name == name) {
+                self.out.event(EventKind::Removed, name, "plugin".into());
+            }
+        }
+        if let Some(plan) = self.planned() {
+            for (name, entry) in &self.lock.plugins {
+                if !failed_plugins.contains(name) && plan.plugins.get(name) != Some(entry) {
+                    bail!(
+                        "update plan entry for plugin `{name}` does not match the resolved plugin"
+                    );
+                }
+            }
+        }
+        Ok(failed_plugins)
+    }
+
+    fn plugin_diffs(&self, plugin: &Plugin, old: &LockedPlugin, entry: &LockedPlugin) {
+        let Ok(repo) = self.git.ensure_commit(&plugin.repo.url, &old.commit) else {
+            return;
+        };
+        let mut seen = BTreeSet::new();
+        for dir in entry.subdirs.values().filter(|d| seen.insert(*d)) {
+            if let Ok(text) = self.git.diff(
+                &repo,
+                &tree_spec(&old.commit, dir),
+                &tree_spec(&entry.commit, dir),
+                self.opts.patch,
+            ) && !text.trim().is_empty()
+            {
+                self.out.block(&text);
+            }
+        }
+    }
+
+    fn compute_desired_links(
+        &mut self,
+        recorded: &BTreeMap<PathBuf, PathBuf>,
+        failed: &BTreeSet<String>,
+        unavailable: &BTreeSet<String>,
+        published: &BTreeSet<String>,
+    ) -> BTreeMap<PathBuf, PathBuf> {
+        let mut desired = BTreeMap::new();
+        for skill in self
+            .manifest
+            .skills
+            .iter()
+            .filter(|s| s.enabled(self.active))
+        {
+            let name = &skill.name;
+            if unavailable.contains(name) {
+                continue;
+            }
+            let links = || {
+                skill
+                    .targets
+                    .agents
+                    .iter()
+                    .map(|agent| agent.dir.join(name))
+            };
+            let keep = |link: PathBuf| recorded.get(&link).map(|target| (link, target.clone()));
+            if failed.contains(name) {
+                desired.extend(links().filter_map(keep));
+                continue;
+            }
+            let snapshot = || {
+                self.lock
+                    .commands
+                    .get(name)
+                    .map(|e| crate::app::skill_dir(self.paths, name, e))
+            };
+            let target = match &skill.origin {
+                Origin::App(_) if published.contains(name) => snapshot(),
+                Origin::Command(_) => snapshot(),
+                Origin::OptionalLocal(dir)
+                    if fs::metadata(dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+                {
+                    self.out
+                        .note(format!("{}: app path unavailable; skipping", skill.name));
                     continue;
                 }
-                dir.clone()
+                Origin::Git(origin) => self
+                    .lock
+                    .skills
+                    .get(name)
+                    .map(|e| self.paths.store_dir(&origin.repo.url, &e.commit, &e.subdir)),
+                Origin::Local(dir) | Origin::OptionalLocal(dir) | Origin::App(dir) => {
+                    if !dir.join("SKILL.md").is_file() {
+                        if (self.opts.dry_run || !self.opts.run_commands)
+                            && self.manifest.apps.values().any(|a| a.selects(&skill.name))
+                            && dir.starts_with(self.paths.store().join("commands"))
+                        {
+                            continue;
+                        }
+                        self.out.error(
+                            &skill.name,
+                            &format!("{} has no SKILL.md", self.paths.tilde(dir)),
+                        );
+                        desired.extend(links().filter_map(keep));
+                        continue;
+                    }
+                    Some(dir.clone())
+                }
+            };
+            if let Some(target) = target {
+                desired.extend(
+                    links()
+                        .filter(|l| *l != target)
+                        .map(|l| (l, target.clone())),
+                );
             }
-        };
-        for agent in &skill.targets.agents {
-            let link = agent.dir.join(&skill.name);
-            if link != target {
-                desired.insert(link, target.clone());
-            }
         }
+        desired
     }
-
-    if opts.locked && lock != old_lock {
-        bail!("skills.lock is out of date: run `skl sync` without --locked");
-    }
-    let state = reconcile(paths, &recorded, &desired, opts, &mut out)?;
-    let installs = crate::plugins::apply(
-        paths,
-        &manifest.plugins,
-        &lock.plugins,
-        &failed_plugins,
-        active,
-        opts.dry_run,
-    )?;
-    for note in installs.notes {
-        out.note(note);
-    }
-    for (name, err) in installs.errors {
-        out.error(&name, &err);
-    }
-    for conflict in installs.conflicts {
-        out.conflict(conflict);
-    }
-    out.plugins += installs.changed;
-
-    if !opts.dry_run {
-        if !opts.locked && (lock != old_lock || !paths.lock().exists()) {
-            lock.save(&paths.lock())?;
-        }
-        state.save(&paths.state())?;
-    }
-    for path in garbage(paths, &lock, &state, &installs.state, &published)? {
-        if opts.dry_run {
-            out.note(format!("would delete cached {}", paths.tilde(&path)));
-        } else {
-            delete_cached(paths, &path)
-                .with_context(|| format!("deleting cached {}", paths.tilde(&path)))?;
-            out.note(format!("deleted cached {}", paths.tilde(&path)));
-        }
-        out.deleted += 1;
-    }
-    Ok((out.finish(&manifest, active), lock))
 }
 
-/// Summarizes how a skill's own files changed between two lock entries, as a
-/// diffstat or, with `patch`, the full diff.
+type AppExport = (
+    BTreeMap<String, CommandSkill>,
+    Vec<String>,
+    Option<Coverage>,
+);
+
+fn export_app(
+    paths: &Paths,
+    alias: &str,
+    app: &crate::export::App,
+    members: &BTreeMap<String, CommandSkill>,
+    manifest: &Manifest,
+    opts: &Options,
+    snapshots: Option<&mut crate::plan::Snapshots>,
+) -> Result<Option<AppExport>> {
+    let Some(export) = crate::export::Export::run(app)? else {
+        return Ok(None);
+    };
+    let staging = snapshots.is_some().then(tempfile::tempdir).transpose()?;
+    let mut install_paths = paths.clone();
+    if let Some(stage) = &staging {
+        install_paths.data = stage.path().to_owned();
+    }
+    let (entries, errors) = export.install(
+        &install_paths,
+        alias,
+        app,
+        members,
+        manifest,
+        opts.update.as_ref(),
+    )?;
+    if let Some(snapshots) = snapshots {
+        for (name, entry) in &entries {
+            let staged = crate::app::skill_dir(&install_paths, name, entry);
+            let source = if staged.exists() {
+                staged
+            } else {
+                crate::export::stored(paths, name, entry)
+            };
+            snapshots.insert(name.clone(), crate::export::Snapshot::capture(&source)?);
+        }
+    }
+    let coverage = app
+        .skills
+        .is_none()
+        .then(|| export.coverage(app))
+        .transpose()?;
+    Ok(Some((entries, errors, coverage)))
+}
+
+fn report_app_event(
+    out: &mut Report,
+    alias: &str,
+    members: &BTreeMap<String, CommandSkill>,
+    name: &str,
+    entry: &CommandSkill,
+) {
+    if members.get(name) != Some(entry) {
+        let version = entry.snapshot.version.replace('\n', " / ");
+        let kind = if members.contains_key(name) {
+            EventKind::Moved
+        } else {
+            EventKind::Added
+        };
+        out.event(
+            kind,
+            name,
+            format!("{alias} {version}").trim_end().to_owned(),
+        );
+    }
+}
+
+fn report_git_change(
+    git: &Git,
+    name: &str,
+    previous: Option<&LockedSkill>,
+    entry: &LockedSkill,
+    url: &str,
+    patch: bool,
+    out: &mut Report,
+) {
+    let commit = short_sha(&entry.commit);
+    let detail = || format!("{} @ {commit}", entry.source);
+    let Some(old) = previous else {
+        return out.event(EventKind::Added, name, detail());
+    };
+    if old == entry {
+        return;
+    }
+    let (kind, mut head) = if old.commit == entry.commit {
+        (EventKind::Updated, detail())
+    } else {
+        (
+            EventKind::Moved,
+            format!("{} → {commit}", short_sha(&old.commit)),
+        )
+    };
+    let diff = describe_change(git, old, entry, url, patch);
+    if diff.as_ref().is_ok_and(|text| text.trim().is_empty()) {
+        head.push_str(" (its files didn't change)");
+    }
+    out.event(kind, name, head);
+    match diff {
+        Ok(text) => out.block(&text),
+        Err(err) => out.note(format!("couldn't show what changed: {err:#}")),
+    }
+}
+
+fn import_command_skill(
+    paths: &Paths,
+    name: &str,
+    origin: &manifest::CommandOrigin,
+    old: Option<&CommandSkill>,
+    patch: bool,
+    out: &mut Report,
+) -> Result<Option<CommandSkill>> {
+    let Some((entry, snapshot)) = crate::app::import(origin)? else {
+        return Ok(None);
+    };
+    let previous = old.map(|e| crate::app::skill_dir(paths, name, e));
+    let diff = (old != Some(&entry))
+        .then(|| snapshot.diff(previous.as_deref().filter(|p| p.is_dir()), false, patch))
+        .transpose()?;
+    snapshot.install_at(&crate::app::skill_dir(paths, name, &entry), &entry.snapshot)?;
+    if let Some(diff) = diff {
+        let kind = if old.is_some() {
+            EventKind::Updated
+        } else {
+            EventKind::Added
+        };
+        out.event(kind, name, format!("command {}", entry.snapshot.version));
+        out.block(&diff);
+    }
+    Ok(Some(entry))
+}
+
 pub(crate) fn describe_change(
     git: &Git,
     old: &LockedSkill,
@@ -868,45 +997,38 @@ pub(crate) fn describe_change(
         return Ok(format!("moved from {}", old.source));
     }
     let repo = git.ensure_commit(url, &old.commit)?;
-    let tree = |commit: &str, subdir: &str| {
-        if subdir.is_empty() {
-            commit.to_string()
-        } else {
-            format!("{commit}:{subdir}")
-        }
-    };
     git.diff(
         &repo,
-        &tree(&old.commit, &old.subdir),
-        &tree(&new.commit, &new.subdir),
+        &tree_spec(&old.commit, &old.subdir),
+        &tree_spec(&new.commit, &new.subdir),
         patch,
     )
 }
 
-/// Finds the directory holding the skill at a freshly resolved commit.
 fn locate(
     git: &Git,
     origin: &GitOrigin,
-    commit: &Result<CommitKey, String>,
+    key: &CommitKey,
     fetched: &BTreeMap<CommitKey, Result<PathBuf, String>>,
     cache: &mut BTreeMap<CommitKey, Vec<git::Candidate>>,
     name: &str,
 ) -> Result<LockedSkill, String> {
-    let key = commit.clone()?;
-    let repo = fetched[&key].clone()?;
-    if !cache.contains_key(&key) {
-        let found = git
-            .candidates(&repo, &key.commit)
-            .map_err(|e| format!("{e:#}"))?;
-        cache.insert(key.clone(), found);
-    }
-    // A declared source's `subdir` limits name lookups to its collection.
-    let candidates: Vec<git::Candidate> = cache[&key]
+    let repo = fetched
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| Err("commit was not fetched".into()))?;
+    let candidates = match cache.entry(key.clone()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(slot) => slot.insert(
+            git.candidates(&repo, &key.commit)
+                .map_err(|e| format!("{e:#}"))?,
+        ),
+    };
+    let candidates: Vec<_> = candidates
         .iter()
         .filter(|c| git::within(&c.subdir, origin.scope.as_deref()))
         .cloned()
         .collect();
-    let candidates = &candidates;
     let under = match &origin.scope {
         Some(scope) => format!(" under `{scope}`"),
         None => String::new(),
@@ -922,7 +1044,7 @@ fn locate(
         }
         dir.clone()
     } else {
-        match crate::git::matching(candidates, name).as_slice() {
+        match git::matching(&candidates, name).as_slice() {
             [one] => one.subdir.clone(),
             [] if candidates.is_empty() => {
                 return Err(format!("{} has no SKILL.md{under}", origin.repo.source));
@@ -949,13 +1071,11 @@ fn locate(
     Ok(LockedSkill {
         source: origin.repo.source.clone(),
         git_ref: origin.repo.git_ref.clone(),
-        commit: key.commit,
+        commit: key.commit.clone(),
         subdir,
     })
 }
 
-/// Flattens a repo subdirectory into one store directory name, so a skill nested inside
-/// another skill's directory never shares files with it. `@root` is the repo root.
 pub(crate) fn store_name(subdir: &str) -> String {
     if subdir.is_empty() {
         return "@root".into();
@@ -966,19 +1086,51 @@ pub(crate) fn store_name(subdir: &str) -> String {
         .replace('/', "%2F")
 }
 
+fn unpack_skills(
+    git: &Git,
+    paths: &Paths,
+    fetched: &BTreeMap<CommitKey, Result<PathBuf, String>>,
+    unpack: &BTreeMap<(CommitKey, String), Vec<&String>>,
+    failed: &mut BTreeSet<String>,
+    out: &mut Report,
+) {
+    let results = parallel(unpack.keys(), |(key, subdir)| {
+        let CommitKey { url, commit } = key;
+        let repo = match fetched.get(key) {
+            Some(result) => result.clone()?,
+            None => git
+                .ensure_commit(url, commit)
+                .map_err(|e| format!("{e:#}"))?,
+        };
+        unpack_skill(
+            git,
+            &repo,
+            commit,
+            subdir,
+            &paths.store_dir(url, commit, subdir),
+        )
+        .map_err(|e| format!("{e:#}"))
+    });
+    for (key, names) in unpack {
+        if let Some(Err(err)) = results.get(key) {
+            for &name in names {
+                out.error(name, err);
+                failed.insert(name.clone());
+            }
+        }
+    }
+}
+
 fn unpack_skill(git: &Git, repo: &Path, commit: &str, subdir: &str, dest: &Path) -> Result<()> {
     unpack_tree(git, repo, commit, subdir, dest, |tmp| {
-        // Never publish a tree an agent can't read: SKILL.md must be a real file.
         let skill = tmp.join("SKILL.md");
         if !fs::symlink_metadata(&skill).is_ok_and(|m| m.is_file()) || fs::read(&skill).is_err() {
-            bail!("SKILL.md at {} is not a readable file", short(commit));
+            bail!("SKILL.md at {} is not a readable file", short_sha(commit));
         }
         Ok(())
     })
 }
 
-/// Unpacks one directory of a commit into the store through a temporary directory,
-/// publishing it only once `check` accepts it.
 pub(crate) fn unpack_tree(
     git: &Git,
     repo: &Path,
@@ -987,17 +1139,17 @@ pub(crate) fn unpack_tree(
     dest: &Path,
     check: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let parent = dest.parent().expect("store paths have a parent");
+    let parent = dest.parent().context("store path has no parent")?;
     fs::create_dir_all(parent)?;
     let name = dest
         .file_name()
-        .expect("store paths have a name")
+        .context("store path has no name")?
         .to_string_lossy();
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
     if tmp.exists() {
         fs::remove_dir_all(&tmp)?;
     }
-    let result = git.export(repo, commit, subdir, &tmp).and_then(|_| {
+    let result = git.export(repo, commit, subdir, &tmp).and_then(|()| {
         check(&tmp)?;
         Ok(fs::rename(&tmp, dest)?)
     });
@@ -1007,7 +1159,6 @@ pub(crate) fn unpack_tree(
     result
 }
 
-/// The links skl created on this machine, with the target each was given.
 pub fn owned_links(paths: &Paths) -> Result<BTreeMap<PathBuf, PathBuf>> {
     State::load(&paths.state())
 }
@@ -1018,7 +1169,7 @@ struct State {
     links: Vec<LinkRecord>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct LinkRecord {
     path: PathBuf,
     target: PathBuf,
@@ -1026,12 +1177,10 @@ struct LinkRecord {
 
 impl State {
     fn load(path: &Path) -> Result<BTreeMap<PathBuf, PathBuf>> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(err) => return Err(err.into()),
+        let Some(text) = read_optional(path)? else {
+            return Ok(BTreeMap::new());
         };
-        let state: State =
+        let state: Self =
             toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
         Ok(state
             .links
@@ -1045,9 +1194,14 @@ impl State {
     }
 }
 
-/// Creates, repoints and removes links. skl owns a link only when the state file
-/// records it with the target it still has. Only owned links are repointed or removed;
-/// anything else at a link's path is a conflict unless `--force` moves it aside.
+enum LinkAction {
+    Keep { owned: bool },
+    Create,
+    Repoint,
+    Force,
+    Conflict,
+}
+
 fn reconcile(
     paths: &Paths,
     recorded: &BTreeMap<PathBuf, PathBuf>,
@@ -1055,71 +1209,51 @@ fn reconcile(
     opts: &Options,
     out: &mut Report,
 ) -> Result<State> {
-    enum Action {
-        Keep { owned: bool },
-        Create,
-        Repoint,
-        Force,
-        Conflict,
-    }
     let owned = |path: &Path, current: &Path| recorded.get(path).is_some_and(|t| t == current);
-
     let mut plan = Vec::with_capacity(desired.len());
-    for (path, target) in desired {
-        let current = match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
-            Ok(meta) => Some(meta),
-        };
-        let link_target = current
-            .as_ref()
-            .filter(|m| m.file_type().is_symlink())
-            .and_then(|_| fs::read_link(path).ok());
-        let action = match (&current, &link_target) {
-            (None, _) => Action::Create,
-            // Already right. A link someone else made stays theirs.
-            (Some(_), Some(t)) if t == target => Action::Keep {
-                owned: owned(path, t),
-            },
-            (Some(_), Some(t)) if owned(path, t) => Action::Repoint,
-            (Some(_), _) if opts.force => Action::Force,
-            (Some(_), _) => Action::Conflict,
-        };
-        plan.push((path, target, action));
-    }
-
-    // Record the links about to be made before making them, so a run that dies halfway
-    // still knows which links it owns.
     let mut state = State::default();
-    for (path, target, action) in &plan {
-        if matches!(
+    let mut intent = recorded.clone();
+    for (path, target) in desired {
+        let action = match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => LinkAction::Create,
+            Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
+            Ok(meta) => {
+                let current = meta
+                    .is_symlink()
+                    .then(|| fs::read_link(path).ok())
+                    .flatten();
+                match current.as_deref() {
+                    Some(t) if t == target => LinkAction::Keep {
+                        owned: owned(path, t),
+                    },
+                    Some(t) if owned(path, t) => LinkAction::Repoint,
+                    _ if opts.force => LinkAction::Force,
+                    _ => LinkAction::Conflict,
+                }
+            }
+        };
+        if !matches!(
             action,
-            Action::Create | Action::Repoint | Action::Force | Action::Keep { owned: true }
+            LinkAction::Conflict | LinkAction::Keep { owned: false }
         ) {
             state.links.push(LinkRecord {
-                path: (*path).clone(),
-                target: (*target).clone(),
+                path: path.clone(),
+                target: target.clone(),
             });
+            intent.insert(path.clone(), target.clone());
         }
+        plan.push((path, target, action));
     }
+    // Persist intent before publishing links. Keep stale records until removal succeeds.
     if !opts.dry_run {
-        let mut intent = State::default();
-        intent.links.extend(
-            recorded
-                .iter()
-                .filter(|(p, _)| !state.links.iter().any(|l| &l.path == *p))
-                .map(|(p, t)| LinkRecord {
-                    path: p.clone(),
-                    target: t.clone(),
-                }),
-        );
-        intent.links.extend(state.links.iter().map(|l| LinkRecord {
-            path: l.path.clone(),
-            target: l.target.clone(),
-        }));
-        intent.save(&paths.state())?;
+        State {
+            links: intent
+                .into_iter()
+                .map(|(path, target)| LinkRecord { path, target })
+                .collect(),
+        }
+        .save(&paths.state())?;
     }
-
     for (path, target) in recorded.iter().filter(|(p, _)| !desired.contains_key(*p)) {
         if fs::read_link(path).is_ok_and(|current| current == *target) {
             if !opts.dry_run {
@@ -1128,60 +1262,69 @@ fn reconcile(
             out.unlinked += 1;
         }
     }
+    apply_link_plan(paths, plan, opts.dry_run, out)?;
+    Ok(state)
+}
 
+fn apply_link_plan(
+    paths: &Paths,
+    plan: Vec<(&PathBuf, &PathBuf, LinkAction)>,
+    dry_run: bool,
+    out: &mut Report,
+) -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut moved = 0;
+        .map_or(0, |d| d.as_secs());
+    let mut moved = 0_usize;
     for (path, target, action) in plan {
         match action {
-            Action::Keep { .. } => {}
-            Action::Create => {
-                if !opts.dry_run {
-                    fs::create_dir_all(path.parent().expect("links have a parent"))?;
+            LinkAction::Keep { .. } => {}
+            LinkAction::Create => {
+                if !dry_run {
+                    fs::create_dir_all(path.parent().context("link path has no parent")?)?;
                     symlink(target, path).with_context(|| format!("linking {}", path.display()))?;
                 }
                 out.linked += 1;
             }
-            Action::Repoint => {
-                if !opts.dry_run {
+            LinkAction::Repoint => {
+                if !dry_run {
                     fs::remove_file(path)?;
                     symlink(target, path).with_context(|| format!("linking {}", path.display()))?;
                 }
                 out.relinked += 1;
             }
-            Action::Force => {
-                // Every move gets its own directory, created fresh, so no backup can
-                // ever replace another.
+            LinkAction::Force => {
                 moved += 1;
-                let slot = paths.backups().join(format!("{stamp}-{}-{moved}", std::process::id()));
-                let backup = slot.join(path.file_name().expect("links have a name"));
-                if !opts.dry_run {
+                let slot = paths
+                    .backups()
+                    .join(format!("{stamp}-{}-{moved}", std::process::id()));
+                let backup = slot.join(path.file_name().context("link path has no name")?);
+                if !dry_run {
                     fs::create_dir_all(paths.backups())?;
-                    fs::create_dir(&slot).with_context(|| format!("creating backup {}", slot.display()))?;
+                    fs::create_dir(&slot)
+                        .with_context(|| format!("creating backup {}", slot.display()))?;
                     fs::write(slot.join("ORIGINAL_PATH"), format!("{}\n", path.display()))?;
-                    fs::rename(path, &backup)
-                        .with_context(|| format!("moving {} to {}", path.display(), backup.display()))?;
+                    fs::rename(path, &backup).with_context(|| {
+                        format!("moving {} to {}", path.display(), backup.display())
+                    })?;
                     symlink(target, path).with_context(|| format!("linking {}", path.display()))?;
                 }
-                out.note(format!("moved {} to {}", paths.tilde(path), paths.tilde(&backup)));
+                out.note(format!(
+                    "moved {} to {}",
+                    paths.tilde(path),
+                    paths.tilde(&backup)
+                ));
                 out.linked += 1;
             }
-            Action::Conflict => out.conflict(format!(
+            LinkAction::Conflict => out.conflict(format!(
                 "{} already exists and skl didn't create it: move it, or rerun with --force to back it up",
                 paths.tilde(path)
             )),
         }
     }
-    Ok(state)
+    Ok(())
 }
 
-/// Lists the store commits and repo caches that neither the lock nor any owned link or
-/// plugin install uses. A sync deletes exactly these, and a dry run prints them.
-/// Sources come from the lock itself, so a skill kept on its old install after a
-/// failed change of source keeps its files. `published` names app skills whose
-/// snapshots belong under `commands` even if a preview hasn't written them.
 fn garbage(
     paths: &Paths,
     lock: &Lock,
@@ -1200,27 +1343,20 @@ fn garbage(
         .collect();
     for (name, entry) in &lock.commands {
         live.insert(("commands".into(), entry.snapshot.digest.clone()));
-        // Content cached by a version 2 lock stays where it is until re-exported.
         if !published.contains(name)
             && crate::export::stored(paths, name, entry).starts_with(store.join("xcode"))
         {
             live.insert(("xcode".into(), entry.snapshot.digest.clone()));
         }
     }
-    for link in &state.links {
-        if let Ok(rest) = link.target.strip_prefix(&store) {
-            let mut parts = rest
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned());
-            if let (Some(key), Some(commit)) = (parts.next(), parts.next()) {
-                live.insert((key, commit));
-            }
-        }
-    }
+    live.extend(
+        state
+            .links
+            .iter()
+            .filter_map(|l| paths.store_live_key(&l.target)),
+    );
     live.extend(crate::plugins::live(paths, &lock.plugins, plugins)?);
     let mut keys: BTreeSet<String> = live.iter().map(|(key, _)| key.clone()).collect();
-    // A complete empty wildcard still references its repository cache even
-    // though it has no individual skills or store commits to keep alive.
     keys.extend(lock.repositories.values().filter_map(|coverage| {
         manifest::source_url(&coverage.source)
             .ok()
@@ -1249,10 +1385,9 @@ fn garbage(
     Ok(unused)
 }
 
-/// Deletes one path `garbage` listed, and a store folder it leaves empty.
 fn delete_cached(paths: &Paths, path: &Path) -> Result<()> {
     fs::remove_dir_all(path)?;
-    let parent = path.parent().expect("cached content has a parent");
+    let parent = path.parent().context("cached content has no parent")?;
     if parent.parent() == Some(&paths.store()) && fs::read_dir(parent)?.next().is_none() {
         fs::remove_dir(parent)?;
     }
@@ -1271,12 +1406,15 @@ fn read_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+#[derive(Clone, Copy)]
+enum EventKind {
+    Added,
+    Updated,
+    Moved,
+    Removed,
 }
 
+#[derive(Default)]
 struct Report {
     dry_run: bool,
     added: usize,
@@ -1291,27 +1429,14 @@ struct Report {
 }
 
 impl Report {
-    fn new(dry_run: bool) -> Self {
-        Self {
-            dry_run,
-            added: 0,
-            updated: 0,
-            removed: 0,
-            linked: 0,
-            relinked: 0,
-            unlinked: 0,
-            plugins: 0,
-            deleted: 0,
-            problems: 0,
-        }
-    }
-
-    fn event(&mut self, mark: char, name: &str, detail: String) {
-        match mark {
-            '+' => self.added += 1,
-            '-' => self.removed += 1,
-            _ => self.updated += 1,
-        }
+    fn event(&mut self, kind: EventKind, name: &str, detail: String) {
+        let (mark, count) = match kind {
+            EventKind::Added => ('+', &mut self.added),
+            EventKind::Removed => ('-', &mut self.removed),
+            EventKind::Updated => ('~', &mut self.updated),
+            EventKind::Moved => ('↑', &mut self.updated),
+        };
+        *count += 1;
         println!("{}", format!("{mark} {name:<32} {detail}").trim_end());
     }
 
@@ -1335,7 +1460,7 @@ impl Report {
         eprintln!("! {message}");
     }
 
-    fn finish(&self, manifest: &manifest::Manifest, active: &Active) -> bool {
+    fn finish(&self, manifest: &Manifest, active: &Active) -> bool {
         let total = manifest.skills.iter().filter(|s| s.enabled(active)).count();
         let plugins = manifest
             .plugins
@@ -1343,8 +1468,7 @@ impl Report {
             .filter(|p| p.enabled(active))
             .count();
         let excluded = manifest.skills.len() + manifest.plugins.len() - total - plugins;
-        let mut parts = Vec::new();
-        for (count, label) in [
+        let parts: Vec<String> = [
             (self.added, "added"),
             (self.updated, "updated"),
             (self.removed, "removed"),
@@ -1353,11 +1477,11 @@ impl Report {
             (self.unlinked, "links removed"),
             (self.plugins, "plugin installs changed"),
             (self.deleted, "cached folders deleted"),
-        ] {
-            if count > 0 {
-                parts.push(format!("{count} {label}"));
-            }
-        }
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
         let mut skills = format!("{total} {}", if total == 1 { "skill" } else { "skills" });
         if plugins > 0 {
             let noun = if plugins == 1 { "plugin" } else { "plugins" };
@@ -1392,34 +1516,29 @@ impl Report {
     }
 }
 
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(7)]
-}
-
-fn dedup<T: Ord>(items: impl Iterator<Item = T>) -> Vec<T> {
-    items.collect::<BTreeSet<_>>().into_iter().collect()
-}
-
-/// Runs `f` over `items` on a few threads, keeping results in order.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+/// Run independent work with at most eight workers. Keep each result with its key.
+fn parallel<T: Ord + Send, R: Send>(
+    items: impl IntoIterator<Item = T, IntoIter: Send>,
+    f: impl Fn(&T) -> R + Sync,
+) -> BTreeMap<T, R> {
+    let mut items = items.into_iter();
+    let workers = items.size_hint().1.unwrap_or(8).min(8);
+    let tasks = Mutex::new(&mut items);
+    let results = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
-        for _ in 0..items.len().min(8) {
+        for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    let result = f(item);
-                    results.lock().unwrap()[i] = Some(result);
+                    let item = tasks.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some(key) = item else { break };
+                    let result = f(&key);
+                    results
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, result);
                 }
             });
         }
     });
-    results
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|r| r.expect("every item ran"))
-        .collect()
+    results.into_inner().unwrap_or_else(PoisonError::into_inner)
 }

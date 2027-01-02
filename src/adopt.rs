@@ -127,13 +127,7 @@ fn prepare_manifest(paths: &Paths, name: &str, options: &SkillOptions) -> Result
         ensure!(
             lock.repositories
                 .get(alias)
-                .is_some_and(|entry| crate::repositories::matches(
-                    group,
-                    entry,
-                    &manifest.agents,
-                    paths
-                )
-                .unwrap_or(false)),
+                .is_some_and(|entry| group.matches_coverage(entry)),
             "source `{alias}` wildcard coverage is missing or stale; run `skl sync` before adopting"
         );
     }
