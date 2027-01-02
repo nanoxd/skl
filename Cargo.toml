@@ -43,3 +43,16 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+redundant_else = "deny"
+match_same_arms = "deny"
+cognitive_complexity = "deny"
+too_many_lines = "deny"
