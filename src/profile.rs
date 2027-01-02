@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use anyhow::{Context, Result};
 
 use crate::manifest;
-use crate::paths::Paths;
+use crate::paths::{self, Paths};
 
 /// The profiles this run installs, such as `personal` on a laptop and nothing on a
 /// server. Skills without `profiles` in the manifest install everywhere.
@@ -25,10 +25,10 @@ pub enum From {
 impl fmt::Display for From {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            From::Flag => "--profile",
-            From::Env => "SKL_PROFILE",
-            From::Machine => "this machine's setting",
-            From::Unset => "nothing set",
+            Self::Flag => "--profile",
+            Self::Env => "SKL_PROFILE",
+            Self::Machine => "this machine's setting",
+            Self::Unset => "nothing set",
         })
     }
 }
@@ -43,15 +43,14 @@ impl Active {
             let value = value.to_string_lossy().into_owned();
             return Self::new(value.split(',').map(str::to_string), From::Env);
         }
-        match fs::read_to_string(paths.profile()) {
-            Ok(text) => Self::new(text.lines().map(str::to_string), From::Machine),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self {
+        match paths::read_optional(&paths.profile())
+            .with_context(|| format!("reading {}", paths.tilde(&paths.profile())))?
+        {
+            Some(text) => Self::new(text.lines().map(str::to_string), From::Machine),
+            None => Ok(Self {
                 names: Vec::new(),
                 from: From::Unset,
             }),
-            Err(err) => {
-                Err(err).with_context(|| format!("reading {}", paths.tilde(&paths.profile())))
-            }
         }
     }
 

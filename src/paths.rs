@@ -1,7 +1,9 @@
 use std::env;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 /// Every location skl reads or writes, resolved once from the environment.
@@ -48,10 +50,7 @@ impl Paths {
             "project {} is not a directory",
             root.display()
         );
-        let key = Sha256::digest(root.as_os_str().as_encoded_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let key = hex_sha256(root.as_os_str().as_encoded_bytes());
         paths.config = root.clone();
         paths.data = paths.data.join("projects").join(key);
         paths.project = Some(root);
@@ -111,12 +110,7 @@ impl Paths {
         } else if let Some(rest) = path.strip_prefix("~/") {
             self.home.join(rest)
         } else {
-            let path = Path::new(path);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                self.config.join(path)
-            }
+            self.config.join(path)
         }
     }
 
@@ -147,4 +141,112 @@ fn dir_from_env(own: &str, xdg: &str) -> Option<PathBuf> {
             .filter(|path| path.is_absolute())
             .map(|dir| dir.join("skl"))
     })
+}
+
+pub fn hex_bytes(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+pub fn hex_sha256(data: &[u8]) -> String {
+    hex_bytes(Sha256::digest(data))
+}
+
+pub fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Canonicalize the nearest existing ancestor even when `path` does not exist yet.
+pub fn resolve_ancestors(path: &Path) -> Result<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    let path = std::path::absolute(path)?;
+    let parent = path.parent().context("path has no existing ancestor")?;
+    let name = path.file_name().context("path has no filename")?;
+    Ok(resolve_ancestors(parent)?.join(name))
+}
+
+pub fn sorted_children(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub fn display_dir(dir: &str) -> &str {
+    if dir.is_empty() { "." } else { dir }
+}
+
+pub fn join_rel(dir: &str, file: &str) -> String {
+    if dir.is_empty() {
+        file.to_owned()
+    } else {
+        format!("{dir}/{file}")
+    }
+}
+
+pub fn tree_spec(commit: &str, dir: &str) -> String {
+    if dir.is_empty() {
+        commit.to_owned()
+    } else {
+        format!("{commit}:{dir}")
+    }
+}
+
+pub fn is_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_valid_subdir(dir: &str) -> bool {
+    dir.is_empty() || dir.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Escape control characters so untrusted metadata cannot inject terminal sequences.
+pub fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Copies a tree containing only regular files and directories, preserving directory modes.
+pub fn copy_regular_tree(source: &Path, dest: &Path) -> Result<()> {
+    for path in sorted_children(source)? {
+        let name = path.file_name().context("entry has no filename")?;
+        let target = dest.join(name);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            fs::create_dir(&target)?;
+            copy_regular_tree(&path, &target)?;
+            fs::set_permissions(&target, meta.permissions())?;
+        } else if meta.is_file() {
+            fs::copy(&path, &target)?;
+        } else {
+            bail!("unsupported file: {}", path.display());
+        }
+    }
+    Ok(())
 }

@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::paths::{file_name, is_hex, tree_spec};
 
 /// Shells out to git so private repos use the same SSH keys and credential helpers
 /// as everything else on the machine.
@@ -23,16 +25,21 @@ pub struct Candidate {
     pub description: Option<String>,
 }
 
-/// The skills a manifest entry without `subdir` resolves to. Frontmatter names win
-/// over directory names, and a repo with a single skill matches any name.
-pub fn matching<'a>(candidates: &'a [Candidate], name: &str) -> Vec<&'a Candidate> {
+/// Matches candidates by frontmatter name first, falling back to directory name.
+pub fn find_by_name<'a>(candidates: &'a [Candidate], name: &str) -> Vec<&'a Candidate> {
     let by_name: Vec<_> = candidates.iter().filter(|c| c.name == name).collect();
     if !by_name.is_empty() {
         return by_name;
     }
-    let by_dir: Vec<_> = candidates.iter().filter(|c| c.dir_name == name).collect();
-    if !by_dir.is_empty() || candidates.len() != 1 {
-        return by_dir;
+    candidates.iter().filter(|c| c.dir_name == name).collect()
+}
+
+/// The skills a manifest entry without `subdir` resolves to. Frontmatter names win
+/// over directory names, and a repo with a single skill matches any name.
+pub fn matching<'a>(candidates: &'a [Candidate], name: &str) -> Vec<&'a Candidate> {
+    let found = find_by_name(candidates, name);
+    if !found.is_empty() || candidates.len() != 1 {
+        return found;
     }
     candidates.iter().collect()
 }
@@ -54,7 +61,7 @@ pub fn within(dir: &str, scope: Option<&str>) -> bool {
 /// The directories holding duplicate names, as a hint toward the `subdir` that
 /// keeps one copy: each skill's parent directory.
 pub fn parents(dirs: &[&str]) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     dirs.iter()
         .map(|dir| {
             dir.rsplit_once('/')
@@ -80,7 +87,7 @@ impl Git {
     /// Resolves a branch, tag or HEAD on the remote to a commit. Full SHAs are returned
     /// as is, since a remote can't be asked for them by name.
     pub fn resolve(&self, url: &str, git_ref: Option<&str>) -> Result<String> {
-        if let Some(sha) = git_ref.filter(|r| is_full_sha(r)) {
+        if let Some(sha) = git_ref.filter(|r| is_hex(r, 40)) {
             return Ok(sha.to_ascii_lowercase());
         }
         let pattern = git_ref.unwrap_or("HEAD");
@@ -90,18 +97,18 @@ impl Git {
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .collect();
-        let exact = |name: String| refs.iter().find(|(_, r)| *r == name).map(|(sha, _)| *sha);
+        let exact = |name: &str| refs.iter().find(|(_, r)| *r == name).map(|(sha, _)| *sha);
         let found = match git_ref {
-            None => exact("HEAD".into()),
-            Some(r) => exact(format!("refs/tags/{r}^{{}}"))
-                .or_else(|| exact(format!("refs/tags/{r}")))
-                .or_else(|| exact(format!("refs/heads/{r}")))
-                .or_else(|| exact(r.into())),
+            None => exact("HEAD"),
+            Some(r) => exact(&format!("refs/tags/{r}^{{}}"))
+                .or_else(|| exact(&format!("refs/tags/{r}")))
+                .or_else(|| exact(&format!("refs/heads/{r}")))
+                .or_else(|| exact(r)),
         };
         match found {
             Some(sha) => Ok(sha.into()),
             None if git_ref
-                .is_some_and(|r| r.len() >= 7 && r.chars().all(|c| c.is_ascii_hexdigit())) =>
+                .is_some_and(|r| r.len() >= 7 && r.bytes().all(|b| b.is_ascii_hexdigit())) =>
             {
                 bail!("`{pattern}` looks like a short commit SHA: use the full 40 characters")
             }
@@ -133,12 +140,7 @@ impl Git {
             else {
                 continue;
             };
-            if name.contains('/')
-                && (tail == name
-                    || tail
-                        .strip_prefix(name)
-                        .is_some_and(|rest| rest.starts_with('/')))
-            {
+            if name.contains('/') && within(tail, Some(name)) {
                 bail!(
                     "tree URL may refer to `{name}`; specify --ref explicitly to separate the ref from the skill directory"
                 );
@@ -150,7 +152,7 @@ impl Git {
     fn fetch_lock(&self, repo: &Path) -> Arc<Mutex<()>> {
         self.fetch_locks
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(repo.to_owned())
             .or_default()
             .clone()
@@ -161,7 +163,7 @@ impl Git {
     fn with_cache<T>(&self, url: &str, update: impl FnOnce(PathBuf) -> T) -> T {
         let repo = self.repo_dir(url);
         let lock = self.fetch_lock(&repo);
-        let _guard = lock.lock().unwrap();
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         update(repo)
     }
 
@@ -204,9 +206,7 @@ impl Git {
                 ]);
                 run(&mut full).with_context(|| format!("fetching {url}"))?;
             }
-            if !has_commit(&repo, commit) {
-                bail!("{url} has no commit {commit}");
-            }
+            ensure!(has_commit(&repo, commit), "{url} has no commit {commit}");
             Ok(repo)
         })
     }
@@ -335,75 +335,69 @@ impl Git {
     /// Export a baseline using only an existing repository. Never initialize or fetch,
     /// including Git's implicit lazy fetching from partial clones.
     pub fn export_cached(&self, url: &str, commit: &str, subdir: &str, dest: &Path) -> Result<()> {
-        if !is_full_sha(commit) {
-            bail!("baseline requires a full locked commit SHA");
-        }
+        ensure!(
+            is_hex(commit, 40),
+            "baseline requires a full locked commit SHA"
+        );
         let repo = self.repo_dir(url);
         if !repo.join("HEAD").is_file() {
             bail!("cached repository is unavailable: {}", repo.display());
         }
-        self.export_inner(&repo, commit, subdir, dest, true)
+        export_inner(&repo, commit, subdir, dest, true)
     }
 
     /// Writes one directory of `commit` into `dest`. The caller extracts to a temporary
     /// directory and renames it into place.
     pub fn export(&self, repo: &Path, commit: &str, subdir: &str, dest: &Path) -> Result<()> {
-        self.export_inner(repo, commit, subdir, dest, false)
+        export_inner(repo, commit, subdir, dest, false)
     }
+}
 
-    fn export_inner(
-        &self,
-        repo: &Path,
-        commit: &str,
-        subdir: &str,
-        dest: &Path,
-        offline: bool,
-    ) -> Result<()> {
-        let tree = if subdir.is_empty() {
-            commit.to_string()
-        } else {
-            format!("{commit}:{subdir}")
-        };
-        fs::create_dir_all(dest)?;
-        let mut command = git();
-        if offline {
-            command
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .env("GIT_ALLOW_PROTOCOL", "")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .args(["-c", "protocol.allow=never"]);
-        }
-        let mut archive = command
-            .arg("-C")
-            .arg(repo)
-            .args(["archive", "--format=tar", &tree])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("running git archive")?;
-        let tar = Command::new("tar")
-            .arg("-xf")
-            .arg("-")
-            .arg("-C")
-            .arg(dest)
-            .stdin(archive.stdout.take().expect("piped stdout"))
-            .output()
-            .context("running tar")?;
-        let archived = archive.wait_with_output()?;
-        if !archived.status.success() {
-            bail!(
-                "git archive {commit} failed: {}",
-                String::from_utf8_lossy(&archived.stderr).trim()
-            );
-        }
-        if !tar.status.success() {
-            bail!(
-                "extracting {commit} failed: {}",
-                String::from_utf8_lossy(&tar.stderr).trim()
-            );
-        }
-        Ok(())
+fn export_inner(repo: &Path, commit: &str, subdir: &str, dest: &Path, offline: bool) -> Result<()> {
+    let tree = tree_spec(commit, subdir);
+    fs::create_dir_all(dest)?;
+    let mut command = git();
+    if offline {
+        command
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["-c", "protocol.allow=never"]);
     }
+    let mut archive = command
+        .arg("-C")
+        .arg(repo)
+        .args(["archive", "--format=tar", &tree])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git archive")?;
+    let stdout = archive
+        .stdout
+        .take()
+        .context("git archive stdout was not piped")?;
+    let tar = Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(dest)
+        .stdin(stdout)
+        .output()
+        .context("running tar")?;
+    let archived = archive.wait_with_output()?;
+    if !archived.status.success() {
+        bail!(
+            "git archive {commit} failed: {}",
+            String::from_utf8_lossy(&archived.stderr).trim()
+        );
+    }
+    if !tar.status.success() {
+        bail!(
+            "extracting {commit} failed: {}",
+            String::from_utf8_lossy(&tar.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 pub fn frontmatter_name(text: &str) -> Option<String> {
@@ -446,10 +440,7 @@ pub fn cache_key(url: &str) -> String {
 }
 
 fn repo_name(repo: &Path) -> String {
-    let file = repo
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let file = file_name(repo);
     let key = file.trim_end_matches(".git");
     key.rsplit('_').next().unwrap_or(key).to_string()
 }
@@ -457,16 +448,12 @@ fn repo_name(repo: &Path) -> String {
 /// Named refs can move. A full commit ref already identifies the only valid pin.
 pub fn pin_matches(requested: Option<&str>, recorded: Option<&str>, commit: &str) -> bool {
     match requested {
-        Some(sha) if is_full_sha(sha) => {
+        Some(sha) if is_hex(sha, 40) => {
             recorded.is_some_and(|r| sha.eq_ignore_ascii_case(r))
                 && sha.eq_ignore_ascii_case(commit)
         }
         _ => requested == recorded,
     }
-}
-
-fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn has_commit(repo: &Path, commit: &str) -> bool {
@@ -488,9 +475,11 @@ fn git() -> Command {
 
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd.stdin(Stdio::null()).output().context("running git")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -501,67 +490,64 @@ fn frontmatter_description(text: &str) -> Option<String> {
     if lines.next()?.trim() != "---" {
         return None;
     }
-    let header: Vec<_> = lines
-        .by_ref()
-        .take_while(|line| line.trim_end() != "---")
-        .collect();
-    // A frontmatter section must be closed; do not inspect Markdown body text.
-    if !text.lines().skip(1).any(|line| line.trim_end() == "---") {
-        return None;
+    // Descriptions require a closing delimiter, unlike the legacy name parser.
+    let end = lines.clone().position(|line| line.trim_end() == "---")?;
+    let mut header = lines.take(end);
+    let value = header.find_map(|line| line.strip_prefix("description:"))?;
+    let description = parse_yaml_scalar(value.trim(), header)?;
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!description.is_empty()).then_some(description)
+}
+
+fn parse_yaml_scalar<'a>(value: &str, following: impl Iterator<Item = &'a str>) -> Option<String> {
+    if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+        return Some(
+            following
+                .take_while(|line| line.is_empty() || line.starts_with([' ', '\t']))
+                .map(|line| line.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
-    let (index, value) = header.iter().enumerate().find_map(|(i, line)| {
-        line.strip_prefix("description:")
-            .map(|value| (i, value.trim()))
-    })?;
-    let description = if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-        header[index + 1..]
-            .iter()
-            .take_while(|line| line.is_empty() || line.starts_with(' ') || line.starts_with('\t'))
-            .map(|line| line.trim())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else if let Some(quoted) = value.strip_prefix('\'') {
-        let mut value = String::new();
+    if let Some(quoted) = value.strip_prefix('\'') {
+        let mut out = String::new();
         let mut chars = quoted.chars().peekable();
         loop {
             match chars.next()? {
                 '\'' if chars.peek() == Some(&'\'') => {
                     chars.next();
-                    value.push('\'');
+                    out.push('\'');
                 }
                 '\'' => {
                     let tail: String = chars.collect();
                     let tail = tail.trim();
-                    if !tail.is_empty() && !tail.starts_with('#') {
-                        return None;
-                    }
-                    break value;
+                    return (tail.is_empty() || tail.starts_with('#')).then_some(out);
                 }
-                c => value.push(c),
+                c => out.push(c),
             }
         }
-    } else if value.starts_with('"') {
+    }
+    if value.starts_with('"') {
         // TOML basic strings share the common YAML double-quoted escapes.
         let doc: toml::Table = format!("description = {value}").parse().ok()?;
-        doc.get("description")?.as_str()?.to_string()
-    } else {
-        if value.starts_with(['[', '{', '&', '*', '!', '|', '>']) {
-            return None;
-        }
+        return Some(doc.get("description")?.as_str()?.to_string());
+    }
+    if value.starts_with(['[', '{', '&', '*', '!', '|', '>']) {
+        return None;
+    }
+    Some(
         value
             .split_once(" #")
             .map_or(value, |(text, _)| text)
-            .to_string()
-    };
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!description.is_empty()).then_some(description)
+            .to_string(),
+    )
 }
 
 /// Ignore hidden mirrors only when the same skill name exists outside hidden folders.
 /// Unique hidden skills (for example .curated collections) remain discoverable.
 pub fn prefer_visible_skills(found: &mut Vec<Candidate>) {
     let hidden = |c: &Candidate| c.subdir.split('/').any(|part| part.starts_with('.'));
-    let visible: std::collections::BTreeSet<_> = found
+    let visible: BTreeSet<_> = found
         .iter()
         .filter(|c| !hidden(c))
         .map(|c| c.name.clone())
@@ -576,7 +562,7 @@ pub fn local_candidates(root: &Path) -> Result<Vec<Candidate>> {
         let mut entries = fs::read_dir(dir)
             .with_context(|| format!("cannot read local collection {}", dir.display()))?
             .collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             let kind = entry.file_type()?;
             if kind.is_dir() && entry.file_name() != ".git" {
@@ -610,18 +596,22 @@ pub fn local_candidates(root: &Path) -> Result<Vec<Candidate>> {
     Ok(found)
 }
 
-#[test]
-fn fetch_serializes_aliases_of_one_cache_only() {
+#[cfg(test)]
+mod tests {
+    use super::*;
     use std::sync::TryLockError;
 
-    let git = Git::new(PathBuf::from("repos"));
-    let alias = git.repo_dir("git@example.org:team/tools.git");
-    let same = git.fetch_lock(&alias);
-    let other = git.fetch_lock(&git.repo_dir("https://example.org/team/other"));
-    git.with_cache("https://example.org/team/tools", |repo| {
-        assert_eq!(repo, alias);
-        assert!(matches!(same.try_lock(), Err(TryLockError::WouldBlock)));
-        assert!(other.try_lock().is_ok());
-    });
-    assert!(same.try_lock().is_ok());
+    #[test]
+    fn fetch_serializes_aliases_of_one_cache_only() {
+        let git = Git::new(PathBuf::from("repos"));
+        let alias = git.repo_dir("git@example.org:team/tools.git");
+        let same = git.fetch_lock(&alias);
+        let other = git.fetch_lock(&git.repo_dir("https://example.org/team/other"));
+        git.with_cache("https://example.org/team/tools", |repo| {
+            assert_eq!(repo, alias);
+            assert!(matches!(same.try_lock(), Err(TryLockError::WouldBlock)));
+            assert!(other.try_lock().is_ok());
+        });
+        assert!(same.try_lock().is_ok());
+    }
 }

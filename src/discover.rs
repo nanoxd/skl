@@ -1,6 +1,8 @@
 use anyhow::Result;
 
-use crate::{git::Git, manifest};
+use crate::git::Git;
+use crate::manifest;
+use crate::paths::{display_dir, escape_controls};
 
 /// Inspect a remote using disposable storage, independent of installed state.
 pub fn run(source: &str, git_ref: Option<&str>) -> Result<bool> {
@@ -16,16 +18,11 @@ pub fn run(source: &str, git_ref: Option<&str>) -> Result<bool> {
         candidates.retain(|c| &c.name == skill || &c.dir_name == skill);
     }
     candidates.sort_by(|a, b| a.subdir.cmp(&b.subdir));
-    println!("Source: {}", display(&url));
+    println!("Source: {}", escape_controls(&url));
     println!("Commit: {commit}");
     let dirs: Vec<&str> = candidates.iter().map(|c| c.subdir.as_str()).collect();
     let files = git.files(&repo, &commit)?;
     for plugin in crate::plugin::containing(&git, &repo, &commit, &files, &dirs) {
-        let root = if plugin.root.is_empty() {
-            "."
-        } else {
-            &plugin.root
-        };
         let extras = if plugin.has_more() {
             format!(", also ships {} that skl doesn't install", plugin.extras())
         } else {
@@ -33,9 +30,9 @@ pub fn run(source: &str, git_ref: Option<&str>) -> Result<bool> {
         };
         println!(
             "Plugin: {} ({}){}",
-            display(&plugin.name),
-            display(root),
-            display(&extras)
+            escape_controls(&plugin.name),
+            escape_controls(display_dir(&plugin.root)),
+            escape_controls(&extras)
         );
     }
     if candidates.is_empty() {
@@ -43,31 +40,13 @@ pub fn run(source: &str, git_ref: Option<&str>) -> Result<bool> {
     } else {
         println!("\nNAME\tSUBDIRECTORY\tDESCRIPTION");
         for candidate in candidates {
-            let subdir = if candidate.subdir.is_empty() {
-                "."
-            } else {
-                &candidate.subdir
-            };
             println!(
                 "{}\t{}\t{}",
-                display(&candidate.name),
-                display(subdir),
-                display(candidate.description.as_deref().unwrap_or(""))
+                escape_controls(&candidate.name),
+                escape_controls(display_dir(&candidate.subdir)),
+                escape_controls(candidate.description.as_deref().unwrap_or(""))
             );
         }
     }
     Ok(true)
-}
-
-// Repository metadata must not introduce terminal controls or additional rows.
-fn display(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
 }

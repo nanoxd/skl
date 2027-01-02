@@ -616,7 +616,7 @@ fn run(cli: Cli) -> Result<bool> {
 
 fn configure_agents(paths: &Paths, action: Option<AgentAction>) -> Result<bool> {
     if matches!(action, Some(AgentAction::Detect)) {
-        let detected = agents::detect(paths)?;
+        let detected = agents::detect(paths);
         if detected.is_empty() {
             println!("No recognized agent configuration directories found.");
         }
@@ -630,9 +630,8 @@ fn configure_agents(paths: &Paths, action: Option<AgentAction>) -> Result<bool> 
         return Ok(true);
     }
     if matches!(action, Some(AgentAction::List)) {
-        for (id, _) in agents::known(paths) {
-            let agent = agents::resolve(id, paths)?;
-            println!("{id:<20} {}", paths.tilde(&agent.dir));
+        for (id, dir) in agents::known(paths) {
+            println!("{id:<20} {}", paths.tilde(&dir.path(paths)));
         }
         return Ok(true);
     }

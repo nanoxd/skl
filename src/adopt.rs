@@ -4,7 +4,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use toml_edit::{InlineTable, value};
 
-use crate::{SkillOptions, agents, manifest, paths::Paths, sync};
+use crate::paths::{self, Paths};
+use crate::{SkillOptions, agents, manifest, sync};
 
 /// Snapshot first, then publish the manifest. Never claim the source installation.
 pub fn run(
@@ -26,23 +27,65 @@ pub fn run(
         "{} is already managed by skl",
         paths.tilde(&source)
     );
+    let resolved = validate_source(paths, &source)?;
+    let destination = validate_destination(paths, name, &resolved)?;
+    let text = prepare_manifest(paths, name, options)?;
+    println!(
+        "{}snapshot {} -> {}",
+        if dry_run { "Would " } else { "Will " },
+        paths.tilde(&source),
+        paths.tilde(&destination)
+    );
+    println!(
+        "The original installation stays unchanged; existing paths remain conflicts. Review `skl sync --dry-run` before explicitly using `skl sync --force` to back them up and replace them."
+    );
+    if dry_run {
+        return Ok(());
+    }
+    let parent = destination
+        .parent()
+        .context("snapshot destination has no parent")?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let content = staging.path().join("content");
+    fs::create_dir(&content)?;
+    paths::copy_regular_tree(&resolved, &content)?;
+    fs::set_permissions(&content, fs::metadata(&resolved)?.permissions())?;
+    fs::rename(&content, &destination)
+        .with_context(|| format!("publishing snapshot {}", paths.tilde(&destination)))?;
+    if let Err(error) = crate::write_atomic(&paths.manifest(), text.as_bytes()) {
+        fs::remove_dir_all(&destination).with_context(|| {
+            format!(
+                "removing unregistered snapshot {} after {error:#}",
+                paths.tilde(&destination)
+            )
+        })?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_source(paths: &Paths, source: &Path) -> Result<std::path::PathBuf> {
     let resolved = source
         .canonicalize()
-        .with_context(|| format!("cannot open installed skill {}", paths.tilde(&source)))?;
+        .with_context(|| format!("cannot open installed skill {}", paths.tilde(source)))?;
     ensure!(
         resolved.is_dir(),
         "{} is not a skill directory",
-        paths.tilde(&source)
+        paths.tilde(source)
     );
-    let skill = resolved.join("SKILL.md");
     ensure!(
-        fs::symlink_metadata(&skill).is_ok_and(|m| m.is_file()),
+        fs::symlink_metadata(resolved.join("SKILL.md")).is_ok_and(|m| m.is_file()),
         "{} needs a regular SKILL.md",
-        paths.tilde(&source)
+        paths.tilde(source)
     );
     // Reject special files and nested symlinks rather than making a partial or
     // machine-dependent copy. The top-level installed link is explicitly resolved.
     validate_tree(&resolved)?;
+    Ok(resolved)
+}
+
+fn validate_destination(paths: &Paths, name: &str, resolved: &Path) -> Result<std::path::PathBuf> {
     let local = paths.config.join("local");
     if let Ok(metadata) = fs::symlink_metadata(&local) {
         ensure!(
@@ -52,9 +95,9 @@ pub fn run(
         );
     }
     let destination = local.join(name);
-    let config = resolve_ancestors(&paths.config)?;
+    let config = paths::resolve_ancestors(&paths.config)?;
     ensure!(
-        !config.join("local").join(name).starts_with(&resolved),
+        !config.join("local").join(name).starts_with(resolved),
         "snapshot destination must not be inside the installed source"
     );
     ensure!(
@@ -62,6 +105,10 @@ pub fn run(
         "snapshot destination {} already exists or cannot be inspected",
         paths.tilde(&destination)
     );
+    Ok(destination)
+}
+
+fn prepare_manifest(paths: &Paths, name: &str, options: &SkillOptions) -> Result<String> {
     let mut doc = crate::read_manifest_doc(paths)?;
     let table = crate::skills_table(&mut doc)?;
     ensure!(
@@ -98,44 +145,7 @@ pub fn run(
     }
     crate::repositories::append(paths, &mut manifest, &lock.repositories)?;
     crate::export::append(paths, &mut manifest, &lock.commands, &Default::default())?;
-    println!(
-        "{}snapshot {} -> {}",
-        if dry_run { "Would " } else { "Will " },
-        paths.tilde(&source),
-        paths.tilde(&destination)
-    );
-    println!(
-        "The original installation stays unchanged; existing paths remain conflicts. Review `skl sync --dry-run` before explicitly using `skl sync --force` to back them up and replace them."
-    );
-    if dry_run {
-        return Ok(());
-    }
-    fs::create_dir_all(destination.parent().unwrap())?;
-    let staging = tempfile::tempdir_in(destination.parent().unwrap())?;
-    let content = staging.path().join("content");
-    copy_tree(&resolved, &content)?;
-    fs::rename(&content, &destination)
-        .with_context(|| format!("publishing snapshot {}", paths.tilde(&destination)))?;
-    if let Err(error) = crate::write_atomic(&paths.manifest(), text.as_bytes()) {
-        fs::remove_dir_all(&destination).with_context(|| {
-            format!(
-                "removing unregistered snapshot {} after {error:#}",
-                paths.tilde(&destination)
-            )
-        })?;
-        return Err(error);
-    }
-    Ok(())
-}
-
-// Canonicalize the nearest existing ancestor even when config does not exist yet.
-fn resolve_ancestors(path: &Path) -> Result<std::path::PathBuf> {
-    if let Ok(real) = path.canonicalize() {
-        return Ok(real);
-    }
-    let path = std::path::absolute(path)?;
-    let parent = path.parent().context("path has no existing ancestor")?;
-    Ok(resolve_ancestors(parent)?.join(path.file_name().context("path has no filename")?))
+    Ok(text)
 }
 
 fn validate_tree(path: &Path) -> Result<()> {
@@ -151,26 +161,6 @@ fn validate_tree(path: &Path) -> Result<()> {
             validate_tree(&entry.path())?;
         }
     }
-    Ok(())
-}
-
-fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
-    fs::create_dir(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
-        } else {
-            ensure!(
-                kind.is_file(),
-                "source changed while snapshotting {}",
-                entry.path().display()
-            );
-            fs::copy(entry.path(), destination.join(entry.file_name()))?;
-        }
-    }
-    fs::set_permissions(destination, fs::metadata(source)?.permissions())?;
     Ok(())
 }
 

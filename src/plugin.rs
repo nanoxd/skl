@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::git::Git;
+use crate::paths::{display_dir, join_rel};
 
 /// The manifests that mark a plugin's root directory.
 const MANIFESTS: [&str; 2] = [".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
@@ -47,14 +48,10 @@ impl Plugin {
     /// Tells the user that the plugin's agents, commands or hooks stay behind, and
     /// how to install the whole plugin instead.
     pub fn warn(&self, source: &str) {
-        let at = if self.root.is_empty() {
-            "."
-        } else {
-            &self.root
-        };
         eprintln!(
-            "warning: plugin `{}` ({at}) also ships {}, which installing its skills alone leaves out. Skills that hand work to them won't find them.",
+            "warning: plugin `{}` ({}) also ships {}, which installing its skills alone leaves out. Skills that hand work to them won't find them.",
             self.name,
+            display_dir(&self.root),
             self.extras()
         );
         eprintln!(
@@ -67,14 +64,11 @@ impl Plugin {
     pub fn command(&self, source: &str) -> String {
         match &self.marketplace {
             Some(_) => format!("skl add {source} --plugin {}", self.name),
-            None => {
-                let at = if self.root.is_empty() {
-                    "."
-                } else {
-                    &self.root
-                };
-                format!("skl add {source} --plugin {} --subdir {at}", self.name)
-            }
+            None => format!(
+                "skl add {source} --plugin {} --subdir {}",
+                self.name,
+                display_dir(&self.root)
+            ),
         }
     }
 }
@@ -94,7 +88,7 @@ pub fn containing(
         while let Some(dir) = current {
             if MANIFESTS
                 .iter()
-                .any(|m| set.contains(join(dir, m).as_str()))
+                .any(|m| set.contains(join_rel(dir, m).as_str()))
             {
                 roots.insert(dir.to_owned());
                 break;
@@ -113,15 +107,15 @@ pub fn containing(
             let name = MANIFESTS
                 .iter()
                 .find_map(|m| {
-                    let manifest = read_json(git, repo, commit, &set, &join(&root, m))?;
+                    let manifest = read_json(git, repo, commit, &set, &join_rel(&root, m))?;
                     Some(manifest.get("name")?.as_str()?.to_owned())
                 })
                 .unwrap_or_else(|| root.rsplit('/').next().unwrap_or_default().to_owned());
-            let inside = |sub: &str| join(&root, sub) + "/";
-            let agents = inside("agents");
+            let inside = |sub: &str| join_rel(&root, sub) + "/";
+            let agents_prefix = inside("agents");
             let agents = files
                 .iter()
-                .filter_map(|f| f.strip_prefix(&agents)?.strip_suffix(".md"))
+                .filter_map(|f| f.strip_prefix(&agents_prefix)?.strip_suffix(".md"))
                 .filter(|stem| !stem.contains('/'))
                 .map(str::to_owned)
                 .collect();
@@ -141,21 +135,13 @@ pub fn containing(
             Plugin {
                 agents,
                 commands: files.iter().any(|f| f.starts_with(&commands)),
-                hooks: set.contains(join(&root, "hooks/hooks.json").as_str()),
+                hooks: set.contains(join_rel(&root, "hooks/hooks.json").as_str()),
                 marketplace: listed,
                 name,
                 root,
             }
         })
         .collect()
-}
-
-fn join(dir: &str, file: &str) -> String {
-    if dir.is_empty() {
-        file.to_owned()
-    } else {
-        format!("{dir}/{file}")
-    }
 }
 
 fn read_json(
